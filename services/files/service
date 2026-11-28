@@ -3,6 +3,7 @@
 #  deckkit / files —— 服务入口
 #
 #    deck files status               状态一览
+#    deck files check                体检：2049 / 111 / 导出 / 挂载 四项，只说原因
 #    deck files mount                挂载 Deck 家目录（会进访达侧边栏）
 #    deck files ensure               幂等修复：没挂上就挂上（菜单栏会定期调）
 #    deck files toggle               切换挂载/卸载（菜单栏点一下就走它）
@@ -86,8 +87,93 @@ sys.exit(0)
 PY
 }
 
-nfs_port_open() {
-  deck_sh 'ss -ltn 2>/dev/null | grep -q ":2049 "' 2>/dev/null
+# ── 从 **Mac 侧** 探端口（不是从 Deck 侧 ss）──
+# 为什么必须换边探：Deck 上的 `ss -ltn` 只看得见「有没有监听」，看不见防火墙。
+# 而 firewalld 的 public 区域默认只放行 1024-65535，于是 2049（nfsd）通、
+# 111（portmapper，低端口）被 REJECT —— 可 macOS 的 NFS 客户端默认 vers=3
+# （mount_nfs(8)：「The default is to try version 3 first」），**绕不过** portmapper。
+# 旧实现只探 2049 就放行，于是「端口已开放」+「挂载失败」并存，排查方向全错
+# （2026-10 实测：/etc/exports 被系统更新重置 + 111 被挡，两个原因叠在一起）。
+mac_port_open() {   # <主机> <端口> [超时秒]
+  python3 - "$1" "$2" "${3:-3}" <<'PY' 2>/dev/null
+import socket, sys
+host, port, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+s = socket.socket()
+s.settimeout(timeout)
+try:
+    s.connect((host, port))
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+sys.exit(0)
+PY
+}
+nfs_port_open() { mac_port_open "$DECK_HOST" 2049; }   # nfsd
+portmap_open()  { mac_port_open "$DECK_HOST" 111; }    # rpcbind / portmapper
+
+# Deck 到底导出没导出 —— **不需要 sudo**：/etc/exports 是 0644，读得到。
+# 这是整个诊断里最值钱的一条：SteamOS 更新会把 overlay 上的 /etc 恢复成出厂
+# 模板（整份都是注释），于是 exportfs「安静地什么都没导出」，客户端挂载被拒；
+# 而 `exportfs -v` 要 root 才看得到，没有免密 sudo 时旧代码只会报「未配置」，
+# 分不清「真没配」和「查不到」。
+#   0 = 有这一行 / 1 = 没有 / 2 = 读不到（SSH 没通等）
+export_configured() {
+  local out
+  out="$(deck_sh "grep -qE '^[[:space:]]*${NFS_DIR}([[:space:]]|\$)' /etc/exports 2>/dev/null && echo OK || { [ -r /etc/exports ] && echo MISSING || echo UNREADABLE; }" 2>/dev/null)" || return 2
+  case "$out" in
+    OK)      return 0 ;;
+    MISSING) return 1 ;;
+    *)       return 2 ;;
+  esac
+}
+
+# firewalld 到底放没放行 111。查询接口对普通用户开放（实测 `firewall-cmd
+# --list-all` 不用 root），所以能直接问，而不是拿端口探测结果反推。
+#   输出 ALLOW / BLOCK；问不到就什么都不输出（没 firewalld 或 SSH 没通）
+firewalld_portmap() {
+  local out
+  out="$(deck_sh 'firewall-cmd --list-all 2>/dev/null' 2>/dev/null)" || return 1
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out" | awk '
+    /^[[:space:]]*services:/ {
+      if ($0 ~ /(^|[[:space:]])rpc-bind([[:space:]]|$)/) allow = 1
+    }
+    /^[[:space:]]*ports:/ {
+      n = split($0, a, /[[:space:]]+/)
+      for (i = 2; i <= n; i++) {
+        spec = a[i]
+        if (spec !~ /\/tcp$/) continue
+        sub(/\/tcp$/, "", spec)
+        if (spec ~ /^[0-9]+$/) {
+          if (spec + 0 == 111) allow = 1
+        } else if (spec ~ /^[0-9]+-[0-9]+$/) {
+          split(spec, r, "-")
+          if ((r[1] + 0) <= 111 && 111 <= (r[2] + 0)) allow = 1
+        }
+      }
+    }
+    END { print (allow ? "ALLOW" : "BLOCK") }'
+}
+
+# 挂不上的「一句话原因」；挂得上就**什么也不输出**（ensure 每轮都调，安静是硬要求）。
+# 三样都从 Mac 侧问得出来，加起来一秒内。
+nfs_problem() {
+  if ! nfs_port_open; then
+    printf 'Deck 的 2049（nfsd）从 Mac 连不上 —— NFS 服务端没在跑\n'
+    return 1
+  fi
+  if ! portmap_open; then
+    printf '111（portmapper）被挡住 —— macOS 的 NFS 客户端默认 vers=3，绕不过它\n'
+    return 1
+  fi
+  local erc
+  export_configured; erc=$?
+  case "$erc" in
+    1) printf 'Deck 没导出 %s —— /etc/exports 还是出厂模板（系统更新会重置它）\n' "$NFS_DIR"; return 1 ;;
+    2) printf '读不到 Deck 的 /etc/exports（SSH 没通？）\n'; return 1 ;;
+  esac
+  return 0
 }
 
 webdav_state() {
@@ -109,18 +195,29 @@ cmd_status() {
   elif [ "$(want_get)" = "off" ]; then
     printf '%s!%s 已手动卸载 %s（deck files mount 可挂回）\n' "$Y" "$N" "$MOUNT_POINT"
   elif [ "$online" = 1 ]; then
-    printf '%s!%s 未挂载（Deck 在线，会自动补挂）\n' "$Y" "$N"
+    printf '%s!%s 未挂载（Deck 在线，会自动补挂；查原因：deck files check）\n' "$Y" "$N"
   else
     printf '%s✗%s Deck 离线（%s）\n' "$R" "$N" "$DECK_HOST"
   fi
 
   if [ "$online" = 1 ]; then
     printf '  Deck        %s在线%s  %s\n' "$G" "$N" "$DECK_HOST"
-    if nfs_port_open; then printf '  NFS 端口    %s2049 已开放%s\n' "$G" "$N"
-    else                    printf '  NFS 端口    %s未开放%s（deck files provision）\n' "$Y" "$N"; fi
-    local exp; exp="$(deck_sh "sudo -n exportfs -v 2>/dev/null | grep -F '$NFS_DIR ' | head -1" 2>/dev/null)"
-    if [ -n "$exp" ]; then printf '  NFS 导出    %s已导出%s  %s\n' "$G" "$N" "$(printf '%s' "$exp" | tr -s ' ')"
-    else                   printf '  NFS 导出    %s未配置%s\n' "$Y" "$N"; fi
+    if nfs_port_open; then printf '  NFS 端口    %s2049 已开放%s（Mac → Deck）\n' "$G" "$N"
+    else                    printf '  NFS 端口    %s2049 不通%s —— 服务端没在跑（deck files provision）\n' "$Y" "$N"; fi
+    if portmap_open; then
+      printf '  Portmap     %s111 已开放%s（NFSv3 挂载必需）\n' "$G" "$N"
+    else
+      local fw; fw="$(firewalld_portmap 2>/dev/null)"
+      printf '  Portmap     %s111 不通%s%s —— macOS 的 vers=3 挂载会卡在这里\n' "$Y" "$N" \
+        "${fw:+（firewalld 显示 ${fw}）}"
+    fi
+    local erc; export_configured; erc=$?
+    case "$erc" in
+      0) local exp; exp="$(deck_sh "grep -E '^[[:space:]]*${NFS_DIR}([[:space:]]|\$)' /etc/exports | head -1" 2>/dev/null)"
+         printf '  NFS 导出    %s已配置%s  %s\n' "$G" "$N" "$(printf '%s' "$exp" | tr -s ' ')" ;;
+      1) printf '  NFS 导出    %s没配%s —— /etc/exports 还是出厂模板（deck files provision）\n' "$Y" "$N" ;;
+      *) printf '  NFS 导出    %s查不到%s（读不到 Deck 的 /etc/exports）\n' "$Y" "$N" ;;
+    esac
   else
     printf '  Deck        %s离线%s  %s\n' "$R" "$N" "$DECK_HOST"
   fi
@@ -136,6 +233,80 @@ cmd_status() {
   fi
   echo
 }
+
+# check：把「挂不上的原因」一次问清楚。**只读**，不动手 —— 修法直接给命令。
+# 四项的顺序就是故障发生的顺序：服务端在不在 → 防火墙放不放 → 导出有没有 → 挂没挂。
+# 全部从 Mac 侧问，所以它看见的就是 Finder 会碰到的那个网络现实。
+cmd_check() {
+  local fail=0
+
+  hdr "files 体检"
+  if ! deck_online; then
+    bad "Deck 离线（${DECK_HOST}）—— SSH 都不通，后面每一项都查不了"
+    dim "  确认开机 + 同一网段；先 deck ssh true 试一下"
+    return 1
+  fi
+  ok "Deck 在线　${DECK_HOST}"
+
+  # ① nfsd
+  if nfs_port_open; then
+    ok "2049（nfsd）Mac → Deck 通"
+  else
+    fail=1
+    bad "2049（nfsd）Mac → Deck 不通"
+    dim "  Deck 上：sudo systemctl enable --now nfs-server"
+  fi
+
+  # ② portmapper —— NFSv3 的地基，也是最容易被防火墙挡住的一项
+  if portmap_open; then
+    ok "111（portmapper）通"
+  else
+    fail=1
+    bad "111（portmapper）不通"
+    case "$(firewalld_portmap 2>/dev/null)" in
+      BLOCK) dim "  Deck 的 firewalld 没放行 rpc-bind（public 只开了 1024-65535 + ssh，111 是低端口）"
+             dim "  Deck 上：sudo firewall-cmd --permanent --add-service=rpc-bind && sudo firewall-cmd --reload" ;;
+      ALLOW) dim "  firewalld 说放行了、Mac 却连不上 —— 中间设备（路由器/AP）可能拦了 111" ;;
+      *)     dim "  没 firewalld 或问不到 —— Deck 上若另装过防火墙，看它的规则" ;;
+    esac
+  fi
+
+  # ③ 导出（/etc/exports 是 0644，不需要 sudo 就能读）
+  local erc line
+  export_configured; erc=$?
+  case "$erc" in
+    0) ok "/etc/exports 导出了 ${NFS_DIR}"
+       line="$(deck_sh "grep -E '^[[:space:]]*${NFS_DIR}([[:space:]]|\$)' /etc/exports | head -1" 2>/dev/null)"
+       [ -n "$line" ] && dim "  $(printf '%s' "$line" | tr -s ' ')" ;;
+    1) fail=1
+       bad "/etc/exports 没导出 ${NFS_DIR}（整份还是出厂模板）"
+       dim "  系统更新最常带走的就是它。Mac 上：./bin/deck files provision" ;;
+    *) fail=1
+       bad "读不到 Deck 的 /etc/exports" ;;
+  esac
+
+  # ④ 挂载现状
+  local mp; mp="$(nfs_mount_point)"
+  if [ -n "$mp" ]; then
+    if mount_alive; then ok "已挂载：${mp}"
+    else fail=1; bad "${mp} 是陈旧挂载（Deck 睡过）"; dim "  sudo umount -f '$mp'"; fi
+  else
+    dim "未挂载（要挂：deck files mount）"
+    if [ -d "$MOUNT_POINT" ]; then
+      warn "${MOUNT_POINT} 已经存在但没挂东西 —— 挂载会落到 ${MOUNT_POINT}-1"
+      dim "  清掉它：sudo rmdir '$MOUNT_POINT'（/Volumes 属 root，普通用户删不掉）"
+    fi
+  fi
+
+  echo
+  if [ "$fail" = 0 ]; then
+    ok "四项都正常 —— 再挂不上就只剩访达/授权那一侧，deck files mount 会打它的原话"
+    return 0
+  fi
+  dim "照上面每条后面那句命令修，然后 deck files mount"
+  return 1
+}
+
 
 # 清掉「挂着但没响应」的陈旧挂载 —— Deck 睡过之后最常见。
 # 用户级 umount 对卡死的 NFS 常常无效，所以再补一次 diskutil 的强制卸载；
@@ -156,20 +327,38 @@ clear_stale_mount() {
 # 以前这两处各写一遍，改一处忘一处（比如"先探 2049 再调 osascript"这条
 # 就只在其中一处有）。
 mount_now() {
-  # 先探 2049：对着没开 NFS 的主机调 osascript 会干等 40 多秒（实测 46s）
-  nfs_port_open || { warn "Deck 的 NFS 端口 2049 没开。先在 Mac 上跑：deck files provision"; return 1; }
+  mount_fail_kind=""            # preflight / finder —— 决定 cmd_mount 该给人看哪句
+  # 先问「挂得上吗」：对着没开 NFS 的主机调 osascript 会干等 40 多秒（实测 46s），
+  # 而失败时 Finder 只会回一句套话（「此文件服务器将不允许任何额外的用户登录」），
+  # 指不到根因 —— 所以 2049 / 111 / 导出 三样先各自问一遍，谁不对就说谁。
+  local why
+  if ! why="$(nfs_problem)"; then
+    mount_fail_kind=preflight
+    warn "$why"
+    return 1
+  fi
 
   # 名字被占的话 Finder 会挂到 deck-1（见 nfs_mount_point），所以先让位：
   # 只在 $MOUNT_POINT 存在、且**不是**本源的挂载点时才动，而且只删空目录 ——
   # 里面有东西就当它是用户的真实数据，绝不碰（约定 §6）。
   if [ -d "$MOUNT_POINT" ] && [ "$(nfs_mount_point)" != "$MOUNT_POINT" ]; then
-    if rmdir "$MOUNT_POINT" 2>/dev/null; then
+    local rerr=""
+    if rerr="$(rmdir "$MOUNT_POINT" 2>&1)"; then
       dim "  清掉挡名字的空目录 $MOUNT_POINT"
     else
-      warn "$MOUNT_POINT 被占用（不是本源的挂载点，且非空）—— Finder 可能挂到 ${MOUNT_POINT}-1"
+      # 删不掉的原因必须分开说：老代码一律报「非空」，而实际最常见的是
+      # 「/Volumes 属 root，普通用户没有写权限」—— **空目录也删不掉**（实测踩到）。
+      case "$rerr" in
+        *"not empty"*|*"非空"*)
+          warn "$MOUNT_POINT 被占用（里面有东西）—— Finder 会挂到 ${MOUNT_POINT}-1" ;;
+        *)
+          warn "$MOUNT_POINT 是个空目录但删不掉（/Volumes 属 root）—— Finder 会挂到 ${MOUNT_POINT}-1"
+          dim "  想挂回正位先清掉它：sudo rmdir '$MOUNT_POINT'" ;;
+      esac
     fi
   fi
 
+  [ "${MOUNT_VERBOSE:-0}" = 1 ] && echo "… 通过访达挂载 nfs://${DECK_HOST}${NFS_DIR}"
   finder_mount
   local mp; mp="$(nfs_mount_point)"
   # 落在别处、而配置的那个名字现在空着 → 收掉重挂一次。
@@ -182,7 +371,7 @@ mount_now() {
     finder_mount
     mp="$(nfs_mount_point)"
   fi
-  [ -n "$mp" ] || return 1
+  [ -n "$mp" ] || { mount_fail_kind=finder; return 1; }
   if [ "$mp" != "$MOUNT_POINT" ]; then
     # 挂上了，但不在配置的路径上 —— 必须说清楚，别报「没挂上」
     warn "Finder 把它挂到了 ${mp}（配置里是 ${MOUNT_POINT}；名字被占时 Finder 会自动加 -1）"
@@ -193,11 +382,17 @@ mount_now() {
 # 让 Finder 挂，然后等它出现在 mount 表里。
 # 挂载不是瞬时的：轮询而不是死等固定秒数（Finder 那条路要跟 NetAuthSysAgent 说话，
 # 慢的时候 2 秒真不够，然后就报「挂载失败」）。
+#
+# 报错必须带出来：NetAuthSysAgent 的原话是唯一能说清「服务端为什么拒」的线索
+# （「此文件服务器将不允许任何额外的用户登录」= 导出没配 / 被防火墙拦）。
+# 以前 `>/dev/null 2>&1` 把它吞了，只剩一句「挂载失败」—— 排查只能靠猜。
+finder_mount_err=""     # finder_mount 里填；cmd_mount 负责把原话打出来
+mount_fail_kind=""      # mount_now 里填：preflight（服务端没就绪）/ finder（访达拒）
 finder_mount() {
-  osascript -e "mount volume \"nfs://${DECK_HOST}${NFS_DIR}\"" >/dev/null 2>&1
+  finder_mount_err="$(osascript -e "mount volume \"nfs://${DECK_HOST}${NFS_DIR}\"" 2>&1 >/dev/null)"
   local i=0
   while [ "$i" -lt 16 ]; do
-    [ -n "$(nfs_mount_point)" ] && return 0
+    [ -n "$(nfs_mount_point)" ] && { finder_mount_err=""; return 0; }
     sleep 0.5; i=$((i + 1))
   done
   return 1
@@ -212,9 +407,19 @@ cmd_mount() {
     warn "检测到陈旧挂载（Deck 睡过留下的），先尝试清掉"
     clear_stale_mount || die "陈旧挂载清不掉，需要人工：sudo umount -f '$MOUNT_POINT'"
   fi
-  echo "… 通过访达挂载 nfs://${DECK_HOST}${NFS_DIR}"
+  MOUNT_VERBOSE=1                       # 手动挂才打进度；ensure 每轮都跑，要安静
   if mount_now; then ok "挂载成功：$(nfs_mount_point)"
-  else die "挂载失败。可试 Finder cmd+K → nfs://${DECK_HOST}${NFS_DIR}"; fi
+  elif [ "$mount_fail_kind" = "preflight" ]; then
+    # 服务端就没就绪 —— 让人去 cmd+K 白试一次没有意义，直接指回修法
+    dim "  先照上面那句命令修，修完再 deck files mount"
+    return 1
+  else
+    # 服务端看着没问题、是访达这一侧拒的：它的原话就是唯一线索，必须给出来
+    [ -n "$finder_mount_err" ] && bad "访达的原话：${finder_mount_err%%$'\n'*}"
+    dim "  手动试：Finder cmd+K → nfs://${DECK_HOST}${NFS_DIR}"
+    dim "  查原因：deck files check"
+    return 1
+  fi
 }
 
 cmd_unmount() {
@@ -240,7 +445,7 @@ cmd_ensure() {
     clear_stale_mount || { warn "陈旧挂载清不掉，需要手动：sudo umount -f ${MOUNT_POINT}"; return 1; }
   fi
   if mount_now; then ok "已自动挂载 ${MOUNT_POINT}"; return 0; fi
-  warn "自动挂载失败（Deck 可能刚醒，稍后会重试）"
+  dim "  查原因：deck files check"     # 具体原因 mount_now 已经打过，这里只指路
   return 1
 }
 
@@ -252,7 +457,7 @@ cmd_toggle() {
 
 # caps：声明本服务实现了哪些可选子命令（一行一个，命令后可跟一句说明，
 # 说明会被菜单栏拿去当点击提示）。
-cmd_caps() { printf 'ensure\ntoggle 挂载 / 卸载\n'; }
+cmd_caps() { printf 'ensure\ntoggle 挂载 / 卸载\ncheck 体检：查挂不上的原因\n'; }
 
 cmd_open() {
   # 挂载点在就打开它；不在就打开 /Volumes（让用户自己看见缺了什么）
@@ -268,15 +473,34 @@ cmd_url() {
 # ------------------------------------------------------------- provision ---
 cmd_provision() {
   deck_online || die "Deck 离线（${DECK_HOST}）"
+  # 没有终端、Deck 又没配免密 sudo —— 这时候 ssh 根本问不到密码，
+  # 与其把 sudo 的原始报错甩给人，不如先说清楚该怎么办。
+  if [ ! -t 0 ] && ! rsh 'sudo -n true' 2>/dev/null; then
+    die "Deck 上没有免密 sudo，而这里没有终端、问不了密码。
+    在 Terminal.app 里跑：./bin/deck files provision    （会提示输入 Deck 的密码）
+    或者先在 Deck 上配免密 sudo（命令见 provision-root.sh 开头）"
+  fi
   local script="$DECK_DIR/provision-root.sh"
-  [ -f "$script" ] || die "找不到 $script"
+  local restore="$DECK_DIR/nfs-restore.sh"
+  local unit="$DECK_DIR/deckkit-nfs-restore.service"
+  local f
+  for f in "$script" "$restore" "$unit"; do [ -f "$f" ] || die "找不到 $f"; done
   hdr "把 provision 脚本传到 Deck"
-  rsh_put "$script" "$(deck_home)/deckkit/services/files/provision-root.sh" || die "传输失败"
+  # 先建目录：rsh_put 是 `cat > 路径`，父目录不在就直接失败。踩过：系统更新把
+  # ~/deckkit/services/files 清掉了，于是 provision 报「传输失败」—— 而它恰好是
+  # 唯一能把这套东西修好的命令，等于把自己锁死在外面。
+  local home; home="$(deck_home)"
+  rsh "mkdir -p '$home/deckkit/services/files' '$home/deckkit/bin'" || die "在 Deck 上建目录失败"
+  rsh_put "$script"  "$home/deckkit/services/files/provision-root.sh"      || die "传输 provision-root.sh 失败"
+  rsh_put "$restore" "$home/deckkit/bin/nfs-restore.sh"                    || die "传输 nfs-restore.sh 失败"
+  rsh_put "$unit"    "$home/deckkit/services/files/deckkit-nfs-restore.service" || die "传输开机自愈单元失败"
+  # rsh_put 是 `cat >`，不保留本地权限 —— 可执行位单独补一下（单元要直接 exec 它）
+  rsh "chmod 755 '$home/deckkit/bin/nfs-restore.sh'" || warn "nfs-restore.sh 没设成可执行"
   ok "已传输"
-  hdr "在 Deck 上执行（需要免密 sudo）"
-  # -t 只在交互终端加（免密 sudo 已配置时不需要 TTY，而没有终端的环境带 -t
-  # 会直接失败）—— rsh_tty 自己判断。
-  rsh_tty "sudo DECK_NFS_DIR=$(printf '%q' "$NFS_DIR") DECK_NFS_NET=$(printf '%q' "$CLIENT_NET") bash \"\$HOME/deckkit/services/files/provision-root.sh\" $*"
+  hdr "在 Deck 上执行（会问一次 sudo 密码；配过免密就直接过）"
+  # -t 只在交互终端加（没有终端的环境带 -t 会直接失败）—— rsh_tty 自己判断。
+  # 这个 sudo 是**外层**的：脚本因此以 root 跑，里面每条 sudo 都不用再问密码。
+  rsh_tty "sudo DECK_HOME_DIR=$(printf '%q' "$home") DECK_NFS_DIR=$(printf '%q' "$NFS_DIR") DECK_NFS_NET=$(printf '%q' "$CLIENT_NET") bash \"\$HOME/deckkit/services/files/provision-root.sh\" $*"
 }
 
 # ---------------------------------------------------------------- webdav ---
@@ -316,6 +540,7 @@ cmd_webdav() {
 
 case "${1:-status}" in
   status)     shift; cmd_status "$@" ;;
+  check)      shift; cmd_check "$@" ;;
   mount)      shift; cmd_mount "$@" ;;
   ensure)     shift; cmd_ensure "$@" ;;
   toggle)     shift; cmd_toggle "$@" ;;
@@ -325,6 +550,6 @@ case "${1:-status}" in
   url)        cmd_url ;;
   provision)  shift; cmd_provision "$@" ;;
   webdav)     shift; cmd_webdav "$@" ;;
-  -h|--help|help|"") sed -n '2,15p' "$0" | sed 's/^# \?//' ;;
+  -h|--help|help|"") sed -n '2,16p' "$0" | sed 's/^# \?//' ;;
   *) die "files 服务不认识子命令：$1" ;;
 esac

@@ -9,6 +9,8 @@
 #    deck games cover <名字|all>  生成竖版封面 + 横版头图，写进 Steam 的 grid 目录
 #    deck games fix <名字|all>    维修：重挑主程序（排除 CrashHandler）+ 挪开游戏自带的 Windows 版 DXVK
 #    deck games rm <名字>     卸载：Steam 列表条目 + 游戏本体（目录/prefix），一次清掉
+#    deck games dir <名字>     在访达里打开本体目录（游戏文件 + 启动的工作目录）
+#    deck games appdata <名字> 在访达里打开 AppData（Windows 侧用户目录；存档另一半在这里）
 #    deck games shortcut <名字>           单独（重新）登记 Steam 条目（install 收尾时已自动做）
 #    deck games shortcut-remove <名字>     只移除 Steam 条目
 #    deck games protons / shortcut-check / clean / help-all
@@ -216,6 +218,18 @@ write_launcher() {   # 在 Deck 上写启动脚本（Steam 快捷方式的 Exe �
 # 设成 C.UTF-8（不挑语言，只要求 UTF-8）就正常渲染。Steam 启动时本来就有 LANG，
 # 这里只补"没人给它"的情况。
 export LANG="\${LANG:-C.UTF-8}"
+# UnityDoorstop/BepInEx：Wine 对 winhttp 默认走 builtin，游戏目录里那个代理型
+# winhttp.dll 根本不会被加载 —— BepInEx 连日志都不写，汉化/插件静默失效
+# （实测 轮回电车：装了 BepInEx+AutoTranslator，LogOutput.log 停在打包那天）。
+# 指定 native 优先后 doorstop 才进得来；没有本地 winhttp.dll 的游戏只是回落
+# builtin，无副作用。别删，删了汉化就"掉"。
+export WINEDLLOVERRIDES="\${WINEDLLOVERRIDES:+\${WINEDLLOVERRIDES};}winhttp=n,b"
+# Xalia：Proton 自带的「无障碍桥」（.NET 程序），会在游戏启动路径上卡住 ——
+# 实测 Some Game 12：Steam 日志（console-linux.txt）停在 xalia.exe（它的
+# .NET COMException 刷屏），游戏主程序连窗口都没起来（DXVK 一个交换链都不建，
+# 表现就是「点开始没反应」）。游戏不需要无障碍桥，关掉；安装器那条路径
+# 早就这么做（见 deck-lib 的 deckkit_proton_env）。
+export PROTON_USE_XALIA=0
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="\$HOME/.steam/steam"
 export STEAM_COMPAT_DATA_PATH="\$HOME/.steam/steam/steamapps/compatdata/$appid"
 cd "$gamedir" || exit 1
@@ -262,7 +276,7 @@ installer_fingerprint() {   # 在二进制里找安装器自己的招牌字符�
 # 判据全在**文件布局**上，`ls` 就能看出来，**装的时候零成本可查**：
 #   老版 NW.js: 有 nw.pak + ffmpegsumo.dll，**没有** nw.dll / nw_100_percent.pak
 #   新版 NW.js: 有 nw.dll + nw_100_percent.pak，没有 ffmpegsumo.dll（已并进去）
-# 实测对照：Some Game 1（老，黑屏）vs Some Game 14（新，正常）判据完全相反。
+# 实测对照：Some Game 1（老，黑屏）vs Some Game 19（新，正常）判据完全相反。
 #
 # 注意分寸：这只是**风险标签，不是结论** —— 老 NW.js 不必然黑屏（deckkit 里
 # 别的老引擎游戏就没事），黑不黑是「老 NW.js × Proton × 合成路径」的组合结果。
@@ -1134,6 +1148,177 @@ cmd_clean() {
   ok "清掉 ${n} 条残留记录"
 }
 
+# ────── 「本体目录」/「AppData」：在访达里定位（TUI 里那两条命令也走这里）──────
+# 只管**两个目录**，不判断引擎、不猜存档具体在哪一层：
+#
+#   本体   ~/.local/share/deckkit/games/<slug>/game                      （游戏文件 + 启动的工作目录）
+#   AppData compatdata/<appid>/pfx/drive_c/users/steamuser/AppData       （Windows 侧用户目录）
+#
+# 存档要么写在"exe 所在那一层"（引擎用相对路径），要么写在 Windows 侧
+# （%APPDATA%/%LOCALAPPDATA% 都在 AppData 下面）—— 所以这两条就够覆盖。
+# 再往下细分（Unity 在 LocalLow/<公司>/<产品>、MV 在 www/save…）是引擎的事：
+# 猜错了会指着个空目录，比多一次点击更糟；真要细分就在访达里往下点一层。
+#
+# 两者都在 files 服务导出的家目录里 —— 所以 Mac 侧路径 = <挂载点>/<导出根之后的相对路径>。
+# 两处都不猜、都问真东西：
+#   · 挂在哪儿 —— 问 `mount` 表。Finder 的 `mount volume` 在目标名被占时会自己
+#     挂成 /Volumes/deck-1（files 服务为同一个坑写过 nfs_mount_point），
+#     拿配置里的 MOUNT_POINT 去拼就会指着一个空目录。
+#   · 导出根 —— 读 files 的 mac/config.env（改了 DECK_NFS_DIR 这里跟着对），
+#     匹配方式是「源以 `:<导出根>` 结尾」，不写死 steamdeck.local。
+files_nfs_dir() {
+  local v
+  v="$(deckkit_cfg DECK_NFS_DIR "$DECKKIT_ROOT/services/files/mac/config.env")"
+  printf '%s' "${v:-/home/deck}"
+}
+
+# 家目录此刻挂在 Mac 的哪儿；没挂 → 输出空
+deck_home_mount() {
+  local want; want=":$(files_nfs_dir)"
+  mount 2>/dev/null | awk -v want="$want" '
+    $2 == "on" && index($4, "(nfs") == 1 &&
+    substr($1, length($1) - length(want) + 1) == want { print $3; exit }'
+}
+
+# Deck 路径 → Mac 路径（顺带保证家目录挂着）。**只往 stdout 打路径**，
+# 过程信息全走 stderr —— 否则调用方 `mac="$(...)"` 会把提示语当成路径。
+mac_path_of() {
+  local deck_path="$1" nfs_dir mp rel
+  nfs_dir="$(files_nfs_dir)"
+  mp="$(deck_home_mount)"
+  if [ -z "$mp" ]; then
+    dim "  家目录没挂在 Mac 上，先挂一下（deck files ensure）…" >&2
+    # 跨服务：挂载是 files 的活，这里只调它，不把 finder_mount 再抄一份
+    # （约定 §1：同一件事只有一份实现）。
+    "$DECKKIT_ROOT/bin/deck" files ensure >&2 \
+      || { bad "挂载失败" >&2; dim "  也可以手动：deck files mount" >&2; return 1; }
+    mp="$(deck_home_mount)"
+  fi
+  [ -n "$mp" ] || { bad "还是没挂上" >&2; dim "  deck files status 看卡在哪一步" >&2; return 1; }
+  case "$deck_path" in
+    "$nfs_dir"/*) rel="${deck_path#"$nfs_dir"/}" ;;
+    *) bad "不在导出的家目录（${nfs_dir}）里，访达看不到：$deck_path" >&2; return 1 ;;
+  esac
+  printf '%s' "$mp/$rel"
+}
+
+# 把路径还原成**磁盘上真实的写法**（逐级问目录里到底叫什么）。
+#
+# 为什么必须：macOS 的文件系统对 NFC/NFD **不敏感** —— `[ -d ]` 说存在，
+# 但 `open`（走 LaunchServices）敏感：磁盘上是 NFD（`終曲` = 終 + 組合濁点）
+# 而参数写成 NFC 时，`open` 直接报 "does not exist"（实测踩到：
+# Some Game 4 的 game/Save —— 目录明明在，访达就是打不开）。
+# Deck 上从 macOS 拷过去的游戏名基本都是 NFD，所以这条路必须过一遍。
+mac_real_path() {
+  python3 - "$1" <<'PY'
+import os, sys, unicodedata
+p = sys.argv[1]
+absolute = p.startswith("/")
+out, cur = ("/" if absolute else ""), ("/" if absolute else ".")
+for part in p.split("/"):
+    if not part:
+        continue
+    match = None
+    try:
+        for e in os.listdir(cur):
+            if e == part or unicodedata.normalize("NFC", e) == unicodedata.normalize("NFC", part):
+                match = e
+                break
+    except OSError:
+        match = None
+    cur = os.path.join(cur, match if match else part)
+    out = cur
+print(out)
+PY
+}
+
+open_mac_dir() {
+  local mac="$1"
+  if [ ! -d "$mac" ]; then
+    bad "Mac 上没有这个目录：$mac"
+    dim "  NFS 是实时的，多半是记录里的路径过时了：deck games fix <名字>"
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    local real; real="$(mac_real_path "$mac")"
+    [ -d "$real" ] && mac="$real"
+  fi
+
+  if open "$mac" 2>/dev/null; then
+    ok "已在访达打开"
+    dim "  $mac"
+    return 0
+  fi
+
+  # open 失败 —— 实测的根因只有一个：**路径里有 NFC 形态的非 ASCII 名字**。
+  # macOS 的 open/LaunchServices 会把路径正规化成 NFD 再去查，而这个 NFS 挂载
+  # 是逐字节比较的（`[ -d ]`/ls/rsync 都按字节找，所以都正常）。磁盘上存 NFC 的
+  # 目录（实测：Some Game 2 系列那 6 个），open 一律报 "does not exist"。
+  # file URL、符号链接、AppleScript 的 `POSIX file` 全试过，都走同一条正规化 —— 绕不过去。
+  # 所以退一步：打开**最深的纯 ASCII 祖先**，把剩下要点的层级说清楚。
+  local anc="$mac" tail="" base
+  while [ "$anc" != "/" ] && [ -n "$anc" ]; do
+    if printf '%s' "$anc" | LC_ALL=C grep -q '[^ -~]'; then
+      base="$(basename "$anc")"
+      if [ -n "$tail" ]; then tail="$base/$tail"; else tail="$base"; fi
+      anc="$(dirname "$anc")"
+    else
+      break
+    fi
+  done
+  if [ "$anc" != "$mac" ] && [ -d "$anc" ] && open "$anc" 2>/dev/null; then
+    warn "路径里有 NFC 名字，macOS 的「打开」自己进不去 —— 已停在上层"
+    dim "  已打开  $anc"
+    dim "  请点进  $tail"
+    dim "  （NFS 逐字节比较，而 open 会把路径正规化成 NFD —— macOS 的限制，不是路径写错了）"
+    return 0
+  fi
+
+  bad "访达打不开：$mac"
+  return 1
+}
+
+cmd_open_dir() {
+  local want="${1:-}" slug gdir mac
+  [ -n "$want" ] || die "用法：deck games dir <名字>"
+  slug="$(resolve_slug "$want")"
+  [ -n "$slug" ] || die "没有叫「${want}」的记录。deck games ls 看看有哪些"
+  gdir="$(game_dir_of_slug "$slug")"
+  [ -n "$gdir" ] || gdir="$(files_nfs_dir)/.local/share/deckkit/games/${slug}/game"
+
+  hdr "本体目录"
+  dim "  Deck  $gdir"
+  mac="$(mac_path_of "$gdir")" || return 1
+  open_mac_dir "$mac"
+}
+
+# AppData：Windows 侧的用户目录，`%APPDATA%`（Roaming）和 `%LOCALAPPDATA%`（Local）
+# 都在它下面，Unity 那种 LocalLow/<公司>/<产品> 也在 —— 也就是"游戏不写在 exe 旁边"
+# 时它会写到的地方。不判断引擎，直接把这一层打开。
+cmd_appdata_dir() {
+  local want="${1:-}" slug name appid mac
+  [ -n "$want" ] || die "用法：deck games appdata <名字>"
+  slug="$(resolve_slug "$want")"
+  [ -n "$slug" ] || die "没有叫「${want}」的记录。deck games ls 看看有哪些"
+  require_deck
+
+  name="$(mget "$slug" name)"; appid="$(mget "$slug" appid)"
+  [ -n "$appid" ] || die "记录里没有 appid（meta.tsv 不全）—— 拼不出 prefix 路径"
+  # prefix 用 appid 现拼，不读 meta 的 prefix：那里记的是 `.steam/steam/...`，
+  # 那是个**绝对符号链接**，从 Mac 侧看是断的（指向 Mac 上不存在的 /home/deck）。
+  mac="$(mac_path_of "$(files_nfs_dir)/.local/share/Steam/steamapps/compatdata/$appid/pfx/drive_c/users/steamuser/AppData")" || return 1
+
+  hdr "AppData"
+  dim "  游戏  ${name:-$slug}"
+  if [ ! -d "$mac" ]; then
+    bad "还没有这个目录 —— 这款游戏没启动过"
+    dim "  Proton 第一次跑起来才会建 prefix；在 Deck 上把它启动一次再回来看"
+    dim "  （prefix：compatdata/$appid/pfx）"
+    return 1
+  fi
+  open_mac_dir "$mac"
+}
+
 # ─────────────────────── 交互式游戏管理（TUI）───────────────────────
 # 像 htop/vim 那样：**备用屏**里画定长画面，退出后终端恢复原样（不会把一帧帧
 # 列表堆进 scrollback，也不会因为行数超过终端高度而往下滚）。全方向键操作。
@@ -1169,12 +1354,12 @@ tui_restore_global() {
 cmd_tui() {
   if [ ! -t 0 ] || [ ! -t 1 ]; then cmd_list; return 0; fi
   local ROOT; ROOT="$(cd "$SVC_DIR/../.." && pwd)"     # 框架根：$SVC_DIR 是 <root>/services/games
-  local slugs=() names=() sizes=() dates=() sel=0 key rest ans
+  local slugs=() names=() sizes=() dates=() ids=() sel=0 key rest ans
   local expanded=-1 cmd_idx=0 list_h=1
   # raw_rows = 采集到的原始数据（未排序）。排序放在本地做，所以按 s 换排序方式时
   # 不用再问一次 Deck —— 采集和排序彻底分开。
   local raw_rows="" sort_key=date
-  local CMD_LABELS; CMD_LABELS=(卸载 封面 维修)
+  local CMD_LABELS; CMD_LABELS=(本体目录 AppData 卸载 封面 维修)
   # 显示宽度要靠 python 算（bash 数的是字符数，中日文一个占两列）
   local HAVE_PY=0
   command -v python3 >/dev/null 2>&1 && HAVE_PY=1
@@ -1192,18 +1377,19 @@ cmd_tui() {
 
   # 采集：一次 ssh 拿全量原始数据，**不排序** —— 排序交给下面的 apply_sort，
   # 于是「换排序方式」是纯本地操作，不用再联网。
-  # 每行是 `安装日期 \t slug \t 名字 \t 体积`。
+  # 每行是 `安装日期 \t slug \t 名字 \t 体积 \t appid`（appid 显示成「游戏 id」那一列）。
   # 这里**不再调 `deck brief`**：那要再跑一遍 4 个服务的 status（约 4 秒），
   # 而画面本来就不显示那段状态了（理由见 draw 上面的说明）。
   load_list() {
     raw_rows="$(rsh 'for d in "$HOME"/deckkit/services/games/store/*/; do
                     [ -f "$d/meta.tsv" ] || continue
                     n=$(sed -n "s/^name=//p" "$d/meta.tsv" | head -1)
+                    a=$(sed -n "s/^appid=//p" "$d/meta.tsv" | head -1)
                     s=$(sed -n "s/^size=//p" "$d/meta.tsv" | head -1)
                     [ -n "$s" ] || s=$(sed -n "s/^prefix_size=//p" "$d/meta.tsv" | head -1)
                     t=$(sed -n "s/^installed_at=//p" "$d/meta.tsv" | head -1)
                     [ -n "$t" ] || t=$(stat -c %y "$d" 2>/dev/null | cut -d. -f1)
-                    printf "%s\t%s\t%s\t%s\n" "$t" "$(basename "$d")" "$n" "$s"
+                    printf "%s\t%s\t%s\t%s\t%s\n" "$t" "$(basename "$d")" "$n" "$s" "$a"
                   done' 2>/dev/null)"
     apply_sort
     expanded=-1
@@ -1252,16 +1438,16 @@ sys.stdout.write("\n".join("\t".join(r) for r in rows) + "\n")
 ' "$key"
   }
 
-  # 按 sort_key 重排四个并行数组（纯本地）
+  # 按 sort_key 重排五个并行数组（纯本地）
   apply_sort() {
     local keep=""
     if [ "${#slugs[@]}" -gt 0 ] && [ "$sel" -lt "${#slugs[@]}" ]; then keep="${slugs[$sel]}"; fi
 
-    slugs=(); names=(); sizes=(); dates=()
-    local dt slug name size
-    while IFS=$'\t' read -r dt slug name size; do
+    slugs=(); names=(); sizes=(); dates=(); ids=()
+    local dt slug name size id
+    while IFS=$'\t' read -r dt slug name size id; do
       [ -n "$slug" ] || continue
-      dates+=("$dt"); slugs+=("$slug"); names+=("$name"); sizes+=("$size")
+      dates+=("$dt"); slugs+=("$slug"); names+=("$name"); sizes+=("$size"); ids+=("$id")
     done <<< "$(printf '%s\n' "$raw_rows" | sort_rows "$sort_key")"
 
     # 换排序后把选中项**跟住**（按 slug 找它的新位置）—— 否则一按 s
@@ -1298,6 +1484,16 @@ sys.stdout.write("\n".join("\t".join(r) for r in rows) + "\n")
     printf '%s' "$s"
     n=$(( n - ${#s} ))
     while [ "$n" -gt 0 ]; do printf ' '; n=$(( n - 1 )); done
+  }
+  # 右对齐补齐 —— 给「游戏 id」那一列用（数字列右对齐才看得清位数差）。
+  # appid 是纯 ASCII 数字，字符数 == 显示列数，所以这里不用过 python。
+  # 同样别写成一条 local 里引用刚声明的变量（bash 3.2 会偶发 unbound variable）。
+  tui_pad_l() {
+    local n="${1:-0}" s="${2:-}" d
+    [ "${#s}" -gt "$n" ] && s="${s:0:$n}"
+    d=$(( n - ${#s} ))
+    while [ "$d" -gt 0 ]; do printf ' '; d=$(( d - 1 )); done
+    printf '%s' "$s"
   }
 
   # 把一页名字按**显示列宽**截断 + 补齐 —— 这是「条目没对齐」的正解。
@@ -1351,7 +1547,7 @@ sys.stdout.write("\n".join(out) + "\n")
   # 既占 4 行、又每次刷新都要跑一遍 4 个服务的 status，而且操作完还容易和
   # 命令输出挤在一起显得"上面空一大段"。想知道服务状态就用 `deck`。
   draw() {        # 纯渲染：一次 printf 出整屏（不跑命令、不联网、不分多次写 → 不闪不滚）
-    local LINES COLS buf="" total start end i name size row
+    local LINES COLS buf="" total start end i name size row idr sub_ind
     tui_size
     [ "$LINES" -lt 8 ] && LINES=8
     [ "$COLS" -lt 40 ] && COLS=40
@@ -1363,11 +1559,27 @@ sys.stdout.write("\n".join(out) + "\n")
     list_h=$(( LINES - 6 ))
     [ "$list_h" -lt 1 ] && list_h=1
 
-    # 列账："  ▶ "(4) + 日期(10) + "  "(2) + 名字 + " "(1) + 大小(8) + 右侧留 1
+    # 列账："▶ "(2) + 日期(10) + "  "(2) + 名字 + "  "(2) + id(10) + "  "(2) + 大小(7) + 右侧留 1
     # 一律按**显示列**算：名字由 fit_cols 处理成等宽（中日文占 2 列，见那里的说明）
-    local date_w=10 size_w=8
-    local name_w=$(( COLS - 4 - date_w - 2 - 1 - size_w - 1 ))
+    #
+    # 缩进从 4 列收到 2 列（只放一个 ▶ 加一个空格），省下的列给两个**两格**间隙 ——
+    # 之前 id 和体积之间只有一格，数字挤在一起。体积改成右对齐（数字列右对齐才看得清
+    # 位数差），宽度也从 8 收到 7：`4.4G` 这种最多 5 个字符，8 列里有一半是看不见的空格。
+    #
+    # id 列仍是**可选**的：它固定吃 12 列，而名字才是这屏的识别信息 ——
+    # 窄终端里宁可不画 id，也不要为了它把名字挤成「Some Game 2をプレイ…」。
+    # 判据：不画 id 时名字能有 42 列（画了还剩 30 列）。
+    local date_w=10 size_w=7 id_w=0 gap=2
+    local name_w=$(( COLS - 2 - date_w - gap - size_w - gap - 1 ))
+    [ "$name_w" -ge $(( 30 + 10 + gap )) ] && id_w=10
+    [ "$id_w" -gt 0 ] && name_w=$(( name_w - id_w - gap ))
     [ "$name_w" -lt 8 ] && name_w=8
+
+    # 展开行的缩进：宽终端里对齐到**名字列**（▶ 2 + 日期 10 + 间隙 2 = 14），
+    # 窄终端只用 6 —— 五条命令（本体目录/AppData/卸载/封面/维修）在最窄的终端里
+    # 也要放得下。实测 5 条命令整行 = 缩进 + 2 + 48 列。
+    sub_ind=6
+    [ "$COLS" -ge 80 ] && sub_ind=14
 
     # 先回左上 + 清空整屏，再往上画。**顺序不能反**（原来写的是 `\033[J\033[H`）：
     # `\033[J` 是从「当前光标位置」清到屏尾，而那一刻光标还停在上一次绘制的末尾，
@@ -1402,20 +1614,30 @@ sys.stdout.write("\n".join(out) + "\n")
         name="${fitted[$k]:-}"
         size="${sizes[$i]}"
         row="${dates[$i]}"; row="${row:0:date_w}"     # 只显示日期，不带时分秒
+        # 游戏 id 列（右对齐，含前面那 2 个空格）。**不染色**：选中行整行是反显
+        # （\033[7m…\033[0m），在行中间插一个 C_RST 会提前把反显关掉，
+        # 那一段之后的行就变成另一种底色 —— 一列灰色不值得这点麻烦。
+        idr=""
+        [ "$id_w" -gt 0 ] && idr="  $(tui_pad_l "$id_w" "${ids[$i]:-}")"
         if [ "$i" = "$sel" ]; then
-          buf+=$'\033[7m'"  ▶ ${row}  ${name} $(tui_pad "$size_w" "$size")"$'\033[0m'$'\033[K\n'
+          buf+=$'\033[7m'"▶ ${row}  ${name}${idr}  $(tui_pad_l "$size_w" "$size")"$'\033[0m'$'\033[K\n'
         else
-          buf+="    ${row}  ${name} $(tui_pad "$size_w" "$size")"$'\033[K\n'
+          buf+="  ${row}  ${name}${idr}  $(tui_pad_l "$size_w" "$size")"$'\033[K\n'
         fi
-        # 展开行：缩进一层放命令 —— ←/→ 选，回车执行
+        # 展开行：缩进到**名字列**下面（宽终端里一眼能看出这行属于谁；窄终端退回 6 列）
         if [ "$i" = "$expanded" ]; then
-          local cline="      └ "
+          local pad="$sub_ind" cline="└ "
+          while [ "$pad" -gt 0 ]; do cline=" ${cline}"; pad=$(( pad - 1 )); done
           local ci=0
           while [ "$ci" -lt "${#CMD_LABELS[@]}" ]; do
+            # 两段的**显示宽度必须一样**：选中那段是 ` X `（反显）+ 2 空格 = 宽+4，
+            # 没选中的是 ` X` + 3 空格 = 宽+4。以前没选中的是 4 空格（宽+5），
+            # 于是"选中项跑到哪、它右边的文字就横移一列" —— 选到最后一条再绕回
+            # 第一条时最明显（实测那行总宽在 39/40 之间来回跳）。
             if [ "$ci" = "$cmd_idx" ]; then
               cline+=$'\033[7m'" ${CMD_LABELS[$ci]} "$'\033[0m'"  "
             else
-              cline+=" ${CMD_LABELS[$ci]}    "
+              cline+=" ${CMD_LABELS[$ci]}   "
             fi
             ci=$(( ci + 1 ))
           done
@@ -1478,7 +1700,11 @@ sys.stdout.write("\n".join(out) + "\n")
   # 执行展开菜单里选中的那条命令（$1 = 命令下标）
   run_cmd() {
     case "$1" in
-      0)
+      # 「本体目录」「AppData」排在最前：它们**无害**且最常用，而回车展开后
+      # 光标默认落在第一条 —— 老顺序里"回车、回车"就是卸载，手快就没了。
+      0) suspend_run "${slugs[$sel]}" cmd_open_dir "${slugs[$sel]}" ;;
+      1) suspend_run "${slugs[$sel]}" cmd_appdata_dir "${slugs[$sel]}" ;;
+      2)
         # 卸载不可恢复、且会退出 Steam —— 仍然要确认一次
         [ -t 0 ] && { stty -echo 2>/dev/null; TUI_ECHO_OFF=1; }
         prompt_line "卸载「${names[$sel]}」（本体 + Steam 条目 + 封面，不可恢复；会退出 Steam）？[y/N] "
@@ -1488,8 +1714,8 @@ sys.stdout.write("\n".join(out) + "\n")
         if [ "$ans" = y ] || [ "$ans" = Y ]; then
           suspend_run "${slugs[$sel]}" cmd_uninstall --yes --with-shortcut "${slugs[$sel]}"
         fi ;;
-      1) suspend_run "${slugs[$sel]}" cmd_cover "${slugs[$sel]}" ;;
-      2) suspend_run "${slugs[$sel]}" cmd_fix "${slugs[$sel]}" ;;
+      3) suspend_run "${slugs[$sel]}" cmd_cover "${slugs[$sel]}" ;;
+      4) suspend_run "${slugs[$sel]}" cmd_fix "${slugs[$sel]}" ;;
     esac
     expanded=-1
     last_sel=-1
@@ -1591,7 +1817,7 @@ mget() { rsh "sed -n 's/^$2=//p' \"\${HOME}/deckkit/services/games/store/$1/meta
 # 只改这一款游戏（每游戏 play 目录独立），不动别人的启动脚本。
 # 幂等：已经有 chromium-args 就原地替换，不重复加。改前留 .bak。
 fix_nwjs_canvas() {
-  local want="$1" slug gdir
+  local want="$1" slug gdir nwroot pj
   slug="$(resolve_slug "$want")"
   [ -n "$slug" ] || die "没有叫「${want}」的记录。deck games ls 看看有哪些"
   gdir="$(mget "$slug" "game_dir")"
@@ -1601,15 +1827,17 @@ fix_nwjs_canvas() {
   hdr "老 NW.js 黑屏修复"
   dim "  游戏目录 $gdir"
 
-  local pj="$gdir/package.json"
-  if ! rsh "test -f \"$pj\""; then
-    bad "游戏目录里没有 package.json —— 这不是 NW.js 打包的游戏，这条对策不适用"
+  if nwroot="$(nwjs_root_of_slug "$slug")"; then
+    pj="$nwroot/package.json"
+    [ "$nwroot" != "$gdir" ] && dim "  NW.js 根在子目录（${nwroot#$gdir/}）"
+  else
+    bad "游戏目录（含主程序那一层）里没有 package.json —— 这不是 NW.js 打包的游戏，这条对策不适用"
     dim "  （它可能是别的引擎：Unity / RPG Maker VX Ace / Electron… 各有各的解法）"
     return 1
   fi
 
   # 先亮出判据，让人确认确实是这一类
-  local flavor; flavor="$(rsh "d=$(printf '%q' "$gdir"); h='';
+  local flavor; flavor="$(rsh "d=$(printf '%q' "$nwroot"); h='';
     [ -f \"\$d/www/js/rpg_core.js\" ] && h='RPG Maker MV';
     [ -f \"\$d/nw.pak\" ] && [ ! -f \"\$d/nw.dll\" ] && h=\"\$h 老NW.js\";
     [ -f \"\$d/ffmpegsumo.dll\" ] && h=\"\$h ffmpegsumo\";
@@ -1683,12 +1911,16 @@ PYEOF
 
 # 撤销上面的改动（从 .deckkit-orig 还原）
 fix_nwjs_canvas_undo() {
-  local want="$1" slug gdir
+  local want="$1" slug gdir pj nwroot
   slug="$(resolve_slug "$want")"
   [ -n "$slug" ] || die "没有叫「${want}」的记录"
-  gdir="$(mget "$slug" "game_dir")"
-  [ -n "$gdir" ] || gdir="$(dirname "$(mget "$slug" game_exe)")"
-  local pj="$gdir/package.json"
+  if nwroot="$(nwjs_root_of_slug "$slug")"; then
+    pj="$nwroot/package.json"
+  else
+    gdir="$(mget "$slug" "game_dir")"
+    [ -n "$gdir" ] || gdir="$(dirname "$(mget "$slug" game_exe)")"
+    pj="$gdir/package.json"
+  fi
   if ! rsh "test -f \"$pj.deckkit-orig\""; then
     warn "没有备份可还原（$pj.deckkit-orig 不存在）"
     dim "  常见原因：修复前 package.json 就已经是改过的（没有干净原版可留）"
@@ -1730,13 +1962,30 @@ game_dir_of_slug() {
   printf '%s' "$g"
 }
 
+# NW.js 的 package.json 在「主程序所在的那一层」，不一定是记录里的 game_dir。
+# 免安装包里主程序常常在子目录（kdm/、bin/、www/ 之类），只看 game_dir 会把
+# 这一类误判成「不是 NW.js 打包的」—— 实测 Some Game 12：package.json 在 game/kdm，
+# fix --nwjs-webgl 却报「没有 package.json」。所以两条修复路径都按这张顺序找：
+#   主程序所在目录 → game_dir
+# 返回第一个带 package.json 的目录；都没有就返回非零。
+nwjs_root_of_slug() {
+  local slug="$1" cand
+  for cand in "$(dirname "$(mget "$slug" game_exe)")" "$(mget "$slug" "game_dir")"; do
+    case "$cand" in ""|.|/) continue ;; esac
+    if rsh "test -f \"$cand/package.json\""; then printf '%s\n' "$cand"; return 0; fi
+  done
+  return 1
+}
+
 fix_nwjs_webgl() {
-  local want="$1" slug gdir pj args
+  local want="$1" slug gdir pj nwroot args
   slug="$(resolve_slug "$want")"
   [ -n "$slug" ] || die "没有叫「${want}」的记录。deck games ls 看看有哪些"
   gdir="$(game_dir_of_slug "$slug")"; [ -n "$gdir" ] || die "记录里没有游戏目录（meta.tsv 不全）"
-  pj="$gdir/package.json"
-  if ! rsh "test -f \"$pj\""; then
+  if nwroot="$(nwjs_root_of_slug "$slug")"; then
+    pj="$nwroot/package.json"
+    [ "$nwroot" != "$gdir" ] && dim "  NW.js 根在子目录（${nwroot#$gdir/}）"
+  else
     dim "  没有 package.json —— 不是 NW.js 打包的，跳过"
     return 0
   fi
@@ -1847,20 +2096,43 @@ cmd_fix() {
     say ""
     say "  ${C_B}${name}${C_RST}"
 
+    # ⓪ 先把 macOS 中转留下的 NFD 文件名规范化 —— 必须排在挑主程序之前：
+    #    规范化会把主程序自己改名字（ぶちこめ☆… 这种带浊点的），先挑后改的话，
+    #    刚写好的 run.sh 会指向一个已经不存在的老名字（实测 Some Game 17）。
+    fix_nfc_names "$slug" | sed 's/^/  /'
+
     # ① 主程序：默认按（已修好的）排除表重挑
     if [ -n "$exeopt" ]; then
       case "$exeopt" in /*) newexe="$exeopt" ;; *) newexe="$gdir/$exeopt" ;; esac
       if ! rsh "test -f \"$newexe\""; then warn "  Deck 上没有这个文件：$newexe"; continue; fi
     else
-      newexe="$(gctl find-game-exe --dir "$gdir" | head -1)"
+      # 先跳过 HSP3 启动器外壳（"外壳 → 真游戏"正是维修该扳回来的那类错）；
+      # 整棵树里只有外壳时退回原规则 —— 真正的 HSP3 游戏本体不能被判没。
+      newexe="$(gctl find-game-exe --skip-shell --dir "$gdir" | head -1)"
+      [ -n "$newexe" ] || newexe="$(gctl find-game-exe --dir "$gdir" | head -1)"
       if [ -z "$newexe" ]; then warn "  没找到主程序（.exe）—— 用 --exe <相对路径> 指定"; continue; fi
     fi
     if [ "$newexe" = "$oldexe" ]; then
       dim "  主程序没变：$(basename "$newexe")"
     else
       ok "主程序：$(basename "$oldexe") → $(basename "$newexe")"
+      if rsh "grep -a -q OnionSoftware.hsp3.exe \"$oldexe\" && echo yes" 2>/dev/null | grep -q yes; then
+        dim "  原来那个是 HSP3 启动器外壳（只负责转去启动子目录里的真主程序）—— 在 Proton 下它只弹 Error"
+      fi
       write_launcher "$slug" "$appid" "$proton" "$(dirname "$newexe")" "$newexe" "$name" || die "写启动脚本失败"
       rsh "sed -i 's|^game_exe=.*|game_exe=$newexe|' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\""
+      changed=$((changed + 1))
+    fi
+
+    # ①.5 启动脚本里那行关 Xalia 的开关也顺手对齐：老游戏的 run.sh 是在这行
+    # 加进模板之前生成的 —— 它们照样会被 Xalia 卡在启动（Steam 日志停在 xalia.exe，
+    # 游戏窗口一次都没出现）。只在缺的时候重写，不白刷文件时间。
+    local cur_exe lpath
+    cur_exe="$(mget "$slug" game_exe)"
+    lpath="$(launcher_path "$slug")"
+    if [ -n "$cur_exe" ] && ! rsh "grep -q PROTON_USE_XALIA=0 \"$lpath\"" 2>/dev/null; then
+      write_launcher "$slug" "$appid" "$proton" "$(dirname "$cur_exe")" "$cur_exe" "$name" || die "写启动脚本失败"
+      dim "  启动脚本缺 PROTON_USE_XALIA=0（Xalia 会卡住启动）—— 已补"
       changed=$((changed + 1))
     fi
 
@@ -1876,9 +2148,8 @@ cmd_fix() {
     dd="$(rsh "ls \"$gdir\"/*.dll.deckkit-off 2>/dev/null | xargs -r -n1 basename | tr '\n' ' '")"
     [ -n "$dd" ] && dim "  已挪开（想改回来就把 .deckkit-off 后缀去掉）：$dd"
 
-    # NW.js 关了 GPU → MZ 没有 WebGL；macOS 中转的 NFD 文件名 → 引擎 404
+    # NW.js 关了 GPU → MZ 没有 WebGL（NFD 文件名已经在上面的 ⓪ 处理过）
     fix_nwjs_webgl "$slug" | sed 's/^/  /'
-    fix_nfc_names "$slug" | sed 's/^/  /'
 
     # ③ 主程序换了 → 图标/封面跟着重做
     if [ "$newexe" != "$oldexe" ] && [ "$nocover" = 0 ]; then
@@ -1921,7 +2192,7 @@ deck_find_art() {
 # 不是这款游戏的美术。实测 Some Game 1：exe 抠出 256x256 的引擎标志，而游戏真正的
 # 立绘在 `www/icon/icon.png`（128x128，角色图）—— 两者 md5 完全不同，封面就错了。
 # 这不是 Some Game 1 独有：所有 NW.js 的 MV 游戏（含 deckkit 里正常那个
-# Some Game 14）都会中招，因为 peicon.py 只认 exe 资源段，
+# Some Game 19）都会中招，因为 peicon.py 只认 exe 资源段，
 # 不知道 NW.js 这个约定。
 #
 # 判据（NW.js 的官方约定，写在 package.json 里）：
@@ -2113,12 +2384,14 @@ cmd_help() {
     deck games add <exe>    装（自动切桌面模式、杀 Steam、装完收尾）
     deck games add <主程序.exe>  免安装游戏（按主程序定位目录 → 拷到 Deck → 登记 Steam）
     deck games rm <名字>     卸载（Steam 列表条目 + 游戏本体一起清）
+    deck games dir <名字>     在访达里打开本体目录（游戏文件 + 启动的工作目录）
+    deck games appdata <名字> 在访达里打开 AppData（Windows 侧用户目录，存档另一半在这）
     deck games cover <名字|all>  生成封面写进 Steam 的 grid（装完会自动做；用主程序自带图标）
     deck games fix <名字|all>    维修：重挑主程序 + 挪开自带的 Windows 版 DXVK + 修 WebGL 参数 + 修 NFD 文件名
 EOF
   dim "  其它：deck games shortcut <名字> 只登记 Steam 条目 / protons / verify；全部：deck games help-all"
 }
-cmd_help_all() { sed -n '2,30p' "$0" | sed 's/^# \?//'; }
+cmd_help_all() { deckkit_usage_of "$0"; }   # 行号同样不写死（原来的 2,30p 还会把 set -uo pipefail 打出来）
 
 cmd_shortcut_check() { require_deck; hdr "shortcuts.vdf 无损性自检"; gctl shortcut-check; }
 cmd_shortcut_restore() {
@@ -2131,7 +2404,9 @@ cmd_shortcut_restore() {
 # 第三列给的是文件类型过滤：只给 exe（**不写 dir**）→ 选择器里文件夹是灰的。
 # 免安装游戏必须选主程序 exe，不让整份文件夹进来（一个目录里常有好几个版本的 exe）。
 cmd_caps() { printf 'pick 选择安装包（setup.exe）或免安装游戏的主程序（game.exe）\tinstall\texe\n'; }
-usage() { sed -n '2,20p' "$0" | sed 's/^# \?//'; }
+# usage 走公共库的「头部注释块即用法」—— 以前这里写死 `sed -n '2,20p'`，
+# 头注释一改（比如加了 deck games dir 那一行）用法就被截断，而且看不出来。
+usage() { deckkit_usage_of "$0"; }
 
 case "${1:-}" in
   status|st)      shift; cmd_status ;;
@@ -2149,6 +2424,8 @@ case "${1:-}" in
   fix)            shift; cmd_fix "$@" ;;          # 维修：重挑主程序 + 挪开游戏自带的 Windows 版 DXVK
   rm|del|remove)  shift; cmd_rm "$@" ;;           # 简写：deck games rm <名字>（条目+本体一起删）
   clean)          cmd_clean ;;                    # 清掉残留的"已卸载"记录
+  dir|folder|open-dir) shift; cmd_open_dir "$@" ;;   # 在访达里打开本体目录（走 files 的 NFS 挂载）
+  appdata|app-data) shift; cmd_appdata_dir "$@" ;;   # 在访达里打开 AppData（Windows 侧用户目录）
   fonts)          shift; cmd_fonts "${1:-install}" "$@" ;;   # 汉化游戏中文字形（Wine/Proton 层 + fontconfig 别名）
   help|--help|-h) cmd_help ;;
   help-all)       cmd_help_all ;;

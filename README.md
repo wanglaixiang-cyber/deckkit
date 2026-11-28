@@ -36,7 +36,7 @@ deckkit/
 
 ```bash
 # 建个软链（或 deck self-install），之后任意目录直接敲 deck
-ln -sf "$(pwd)/bin/deck" ~/.local/bin/deck   # 在仓库根目录执行（或直接跑 deck self-install）
+ln -sf ~/PycharmProjects/deckkit/bin/deck ~/bin/deck
 
 deck                       # 概览：有哪些服务、Deck 在不在线、各自什么状态
 deck brief                 # 精简状态（一个服务一行；完整：deck status）
@@ -170,6 +170,20 @@ echo "# 我这个服务干什么" > services/<名字>/SERVICE.md
 
 ## 现有服务
 
+### `files` —— Deck 家目录共享
+
+NFS 为主（走访达挂载，所以侧边栏里会出现「deck」），rclone WebDAV 为回退。
+
+```bash
+deck files status          # Deck 在线 / NFS 导出 / 挂载 / WebDAV
+deck files mount           # 挂上，访达侧边栏多一个 deck
+deck files provision       # 在 Deck 上配置 NFS 导出（root，幂等）
+```
+
+完整说明见 [`services/files/SERVICE.md`](services/files/SERVICE.md)。
+
+---
+
 ### `patches` —— Steam 游戏补丁
 
 ```bash
@@ -224,7 +238,7 @@ deck games rm <名字>                   # 卸载：Steam 条目 + 游戏本体�
 
 **没有自动化测试** —— 每个服务的 `SERVICE.md` 里记着实测过程、已知边界和设计原因，
 那是这个项目质量的主要来源；改动请照着 [`docs/约定.md`](docs/约定.md) 末尾的
-《改动纪律》来（先想连带影响，改完实测那条路径）。
+《改动纪律》来（先想连带影响，改完实测那条路径，**修根因而非加防御性补丁**）。
 
 ---
 
@@ -252,14 +266,20 @@ deck games rm <名字>                   # 卸载：Steam 条目 + 游戏本体�
 
 ## 版本控制
 
-deckkit 根目录是一个 git 仓库（框架与各服务定义都在里面）：
+deckkit 根目录是一个 git 仓库，覆盖框架本身与 `services/files`：
 
 ```bash
 cd ~/PycharmProjects/deckkit
 git status
 ```
 
-忽略列表：`_archive/`、`menubar/DeckKit.app/`、`.DS_Store`、`.idea/`。
+框架支持「服务定义留在 deckkit、项目源码放独立仓库」的做法（见
+[`docs/约定.md`](docs/约定.md) §1.1）：`services/<服务>/` 只放怎么管，源码由
+`mac/config.env` 的 `PROJECT_DIR` 指过去。目前没有这样的现役服务 —— 备份时
+整个 deckkit 目录就是完整的。
+
+忽略列表（构建产物 + 归档）：`_archive/`、`menubar/DeckKit.app/`、
+`menubar/AppIcon.icns`、`.DS_Store`、`.idea/`。
 
 ---
 

@@ -149,24 +149,37 @@ cmd_diff() {
 EXE_EXCLUDE='unins|setup|install|vc_redist|dxsetup|dotnet|crashpad|crashhandler|crashreport|launcher_installer|steamerrorreporter|steam\.exe|drive_c/Program Files[^/]*/Steam/|steamwebhelper|winedevice'
 
 # 在一棵目录树里挑主程序：排除上面那些，取最大的 exe
-pick_exe() {   # <根目录> [最大深度]
-  local root="$1" depth="${2:-5}"
+# 第 3 个参数 = 1：跳过「外壳」（PE 里带 HSP3 运行时签名的启动器）—— 只给维修用。
+#   为什么维修才跳：add 的约定是"你点的是哪个就是哪个"（程序按体积猜反而会错，
+#   实测被 UnityCrashHandler32.exe 骗过）；而维修的目标正好是把"挑错了"扳回来，
+#   外壳（HSP3 启动器，只负责 ShellExecute 到子目录里的真游戏）就是该扳掉的那类。
+#   实测 Some Game 12：根目录 358KB 的 HSP3 外壳 vs kdm/Game.exe 2.1MB。
+pick_exe() {   # <根目录> [最大深度] [跳过 HSP3 外壳]
+  local root="$1" depth="${2:-5}" skip="${3:-0}" list
   [ -d "$root" ] || return 0
-  find "$root" -maxdepth "$depth" -type f -iname '*.exe' 2>/dev/null \
-    | grep -viE "$EXE_EXCLUDE" \
-    | while read -r f; do printf '%s\t%s\n' "$(stat -c%s "$f")" "$f"; done \
-    | sort -rn | head -1 | cut -f2
+  list="$(find "$root" -maxdepth "$depth" -type f -iname '*.exe' 2>/dev/null | grep -viE "$EXE_EXCLUDE")"
+  [ -n "$list" ] || return 0
+  if [ "$skip" = 1 ]; then
+    list="$(printf '%s\n' "$list" | while IFS= read -r f; do
+      grep -a -q 'OnionSoftware.hsp3.exe' "$f" 2>/dev/null || printf '%s\n' "$f"
+    done)"
+    [ -n "$list" ] || return 0       # 整棵树里只有外壳 → 返回空，让调用方退回原规则
+  fi
+  printf '%s\n' "$list" | while IFS= read -r f; do printf '%s\t%s\n' "$(stat -c%s "$f")" "$f"; done | sort -rn | head -1 | cut -f2
 }
 
 # 找游戏主程序：默认在 prefix 的 drive_c 里找（装 exe 的游戏，装完才找得到）；
 # `--dir <路径>` 在任意目录里找（免安装游戏：拷过去就已经在那儿了）
+# `--skip-shell` 跳过 HSP3 启动器外壳（维修用，见 pick_exe 的说明）
 cmd_find_game_exe() {
+  local skip=0
+  [ "${1:-}" = "--skip-shell" ] && { skip=1; shift; }
   if [ "${1:-}" = "--dir" ]; then
     shift
-    pick_exe "$1" 6
+    pick_exe "$1" 6 "$skip"
     return 0
   fi
-  pick_exe "$(prefix_dir "$1")/pfx/drive_c" 5
+  pick_exe "$(prefix_dir "$1")/pfx/drive_c" 5 "$skip"
 }
 
 # 把「装好的应用」变成一个桌面菜单项：名字/图标取自 prefix 里 Proton 生成的

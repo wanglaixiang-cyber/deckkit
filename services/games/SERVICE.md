@@ -15,6 +15,8 @@ deck games add '<主程序>' --root ..     # 主程序在 bin/ 里、数据在�
 deck games ls                         # 只列已装的
 deck games shortcut <名字>             # 补登记（装完会自动做）
 deck games rm <名字>                   # 卸载：Steam 条目 + 游戏本体（目录/prefix），一次清掉
+deck games dir <名字>                  # 在访达里打开本体目录（游戏文件 + 启动的工作目录）
+deck games appdata <名字>              # 在访达里打开 AppData（Windows 侧用户目录）
 deck games fonts                       # 汉化游戏中文字形（Wine/Proton 层 + fontconfig 别名）—— 见《中文显示》一节
 ```
 
@@ -43,12 +45,12 @@ deck games fonts                       # 汉化游戏中文字形（Wine/Proton 
 | 环节 | 做法 |
 |---|---|
 | 定位游戏目录 | **你选的主程序在哪儿，游戏目录就是哪一层**（不用猜）。一个目录里常有好几个 exe（汉化版/原版/不同版本/`UnityCrashHandler32.exe`），「按体积挑」猜错是必然 —— 实测 轮回电车 就是这么装错的。`--root ..` 可以往上一层（主程序在 `bin/`、数据在外面的情况） |
-| 选中就判定 | 名字像 `*CrashHandler*`/`unins*`/`setup*`/redist → **直接拒绝**；同层还有别的 exe → 提示「同目录还有 X，确认跑的是这个」；exe < 32KB（引导器）→ 提醒；上一层看着有 `data/`/`*_Data/`/`*.xp3`/`package.json` → 提示 `--root ..`（都是提醒，不拦你） |
+| 选中就判定 | 名字像 `*CrashHandler*`/`unins*`/`setup*`/redist → **直接拒绝**；同层还有别的 exe → 提示「同目录还有 X，确认跑的是这个」；exe < 32KB（引导器）→ 提醒；上一层看着有 `data/`/`*_Data/`/`*.xp3`/`package.json` → 提示 `--root ..`（都是提醒，不拦你，**你点的就是它**；点到了外壳就去 `deck games fix`，见下） |
 | 拷到 Deck | `tar \| ssh tar -x`（rsync 在 mac/Deck 版本不一致时会翻车）。落 `~/.local/share/deckkit/games/<slug>/game/` —— 和 `run.sh` 同一目录，于是 `deck games rm` 里那条 `rm -rf` 就把游戏本体一起删了，不留残渣 |
 | 拷完复核 | 用**改进后的排除规则**在拷过去的目录里再挑一遍：挑出来的 ≠ 你选的 → 明确告诉你「按规则会挑 Y，起不来就 `deck games fix <名字> --exe Y`」（这就是「选错了也能救」那一步） |
 | macOS 垃圾 | 两个开关都要：`COPYFILE_DISABLE=1`（不加的话 bsdtar 会给每个带 xattr 的文件附一份 AppleDouble `._名字`，.DS_Store 全排除掉也照样落一地）＋ `--no-xattrs`（不加的话 Deck 的 GNU tar 对每个文件刷一行 `Ignoring unknown extended header keyword`，879M 刷出十几万行） |
 | dir slug | 目录名允许中日文（`Some Game 5ver1-01`），显示名原样进 Steam |
-| 主程序 | `gamectl find-game-exe --dir <游戏目录>`：排除 unins/setup/redist/… 后取最大的 exe；你点的就是 exe 的话直接用它 |
+| 主程序 | `gamectl find-game-exe --dir <游戏目录>`：排除 unins/setup/redist/… 后取最大的 exe；你点的就是 exe 的话直接用它（**点到了外壳**也能救：`deck games fix` 会跳过 HSP3 外壳重挑） |
 | prefix | 照旧先建一个**空的**：第一次启动时 Proton 自己初始化（日志 `Upgrading prefix from None to 11.0-100`） |
 | 会话 | 只有"写 `shortcuts.vdf`"这一步需要 Steam 不在跑（和 `shortcut` 共用），拷贝、挑主程序都不需要 |
 | 封面 | 和安装包那条一样**自动**做（`--no-cover` 跳过）：取游戏自带图标（没有才抠 exe）→ 渲染 → 写 grid 全套 5 个 |
@@ -74,6 +76,27 @@ Some Game 5 ver1.01（SRPG Studio，878M 免安装目录）：
     → 全过程 36 秒（含 879M 拷贝）
   真能跑（按 Steam 的默认环境：不设 PROTON_LOG 即 WINEDEBUG=-all、DXVK_LOG_LEVEL=none）：
     run.sh → game.exe 15.9% CPU + 窗口「Some Game 5ver1.01」1024x768 ✓
+
+Some Game 12（RPG Maker MZ / NW.js，本体在 kdm/ 子目录，1.3G）：
+  deck games add '.../Some Game 12/Some Game 12.exe'
+    → 挑中的是根目录那个 358KB 的 **HSP3 外壳**（字符串里有 OnionSoftware.hsp3.exe +
+      ShellExecuteA/WinExec，它只负责转去启动 kdm\Game.exe；游戏自带的
+      启动说明.txt 也写着"在 Wine/Proton 下文字会乱码，不用它也行"）
+    → 直接跑 run.sh：只弹出一个 137x82 的 "Error" 小窗，DXVK 一个交换链都不建
+    → 在 Steam 里点（04:04 / 04:05 / 04:24 三次）：console-linux.txt 停在
+      [Gamescope WSI] Executable name: xalia.exe —— 之后一条 Game: … 都没有，
+      7 秒后 Steam 把这一批 tracked process 全移除
+  deck games fix 'Some Game 12' --exe kdm/Game.exe
+    → run.sh 改成 cd .../game/kdm 再跑 Game.exe；模板这时已带 PROTON_USE_XALIA=0
+    → NW.js 的 38 个进程（main + gpu-process + renderer + utility）全部起来，游戏可玩 ✓
+
+  教训：
+    1) **"最大的 exe" 在免安装包里也可能是外壳** —— HSP3/启动器就干这个；真正的主程序
+       在子目录（kdm/Game.exe），先看游戏目录里的 启动说明.txt / README。
+    2) **Xalia 不只是"非 Steam 上下文"会崩** —— 这个全新 prefix 上、在 Steam 里点也一样
+       卡住（proton 拉起它之后就没下文）。所以 run.sh 模板现在直接 PROTON_USE_XALIA=0。
+    3) 子目录里的 NW.js，package.json 不在 game_dir —— `fix --nwjs-webgl` 以前会报
+       "没有 package.json"，现在按「主程序所在目录 → game_dir」找。
 ```
 
 ## 封面（`deck games cover`）
@@ -105,7 +128,7 @@ deck games cover <名字> --reicon        # 丢掉缓存的图标，重新取一
   **RPG Maker MV 的官方标志**（戴学士帽拿剑的 Q 版小人），不是这款游戏的美术。
   实测 Some Game 1：exe 抠出 256×256 的引擎标志，而游戏真正的立绘在 `www/icon/icon.png`
   （128×128，角色图），md5 完全不同 —— 封面就挂了个引擎图标上去。
-  **所有 NW.js 的 MV 游戏都会中招**（含正常那个 Some Game 14）。
+  **所有 NW.js 的 MV 游戏都会中招**（含正常那个 Some Game 19）。
   取图顺序：
   1. `package.json` 的 `window.icon`（NW.js 的官方约定，通常就是 `www/icon/icon.png`）
   2. 兜底约定的 `www/icon/icon.png` / `icon.png`（≥1KB 才算，避开占位小图）
@@ -137,8 +160,23 @@ deck status       # 完整状态（全量 dump）
 - **版面**：标题 / 分隔线 / 游戏列表 / 分隔线 / 提示。**不再往列表里塞服务状态** ——
   那是另一件事（`deck brief`），塞进来既占 4 行、每次刷新还要多跑一遍 4 个服务的
   `status`（约 4 秒），想看服务状态直接敲 `deck`。
-- **每行 = 安装日期 + 名字 + 大小**，默认按**安装日期正序**（旧的在上）。
+- **每行 = 安装日期 + 名字 + 游戏 id + 大小**，默认按**安装日期正序**（旧的在上）。
   日期取自 `meta.tsv` 的 `installed_at`，没有就退回 store 目录的 mtime。
+  **游戏 id** 就是 `meta.tsv` 的 `appid`（免安装游戏那串 `crc32` 大数，和 Steam 的
+  `shortcuts.vdf`、`compatdata/<appid>` 对得上），右对齐显示。
+- **列账**（都按显示列算）：
+
+  ```
+  ▶ 2026-10-15  Some Game 1                              4091220256   817M
+  └ 缩进 2 ┘└ 日期 10 ┘└ 名字 ┘└ 2 格 ┘└ id 10 ┘└ 2 格 ┘└ 体积 7 ┘
+  ```
+
+  缩进只占 **2 列**（一个 `▶` 加一个空格），省下来的列给了两个**两格**间隙 ——
+  之前 id 和体积之间只有一格，数字挤成一团。体积**右对齐**（数字列右对齐才看得清
+  位数差），宽度 7（`4.4G` 这种最多 5 个字符，8 列里有一半是看不见的空格）。
+  id 列仍是**可选**的：它固定吃 12 列，**终端窄于 66 列时自动隐藏** ——
+  名字才是这屏的识别信息，为了塞 id 把名字挤成一排省略号是倒过来的取舍
+  （实测 64 列下退回原来的宽度，仍然对得齐）。
 - **`s` 换排序**：日期 → 名称 → 大小 → 日期，当前方式直接写在提示行里。
   排序是**本地**做的（采集和排序分开），所以按 `s` 不会再问一次 Deck。
   三个键里「大小」不能拿 `sort` 排 —— `380M`/`3.1G` 是带单位的字符串，
@@ -147,6 +185,10 @@ deck status       # 完整状态（全量 dump）
 - **对齐是按显示列算的**，不是字符数：中日文一个字占 2 列，所以名字用 python
   按 `east_asian_width` 截断+补齐（组合字符算 0 列）——
   不然中日文行会整片错位（这正是以前列表"没对齐"的原因）。
+- **展开行里"选中段"和"未选中段"的宽度必须相同**：选中是 ` X `（反显）+ 2 空格，
+  未选中是 ` X` + 3 空格，两者都是「字宽 + 4」。差一列时，选中项一移动，**它右边的
+  文字就整体横移**（实测那行总宽会在 46/47 之间跳），最明显的是选到最后一条再绕回
+  第一条的时候。
 - **键位全是方向键**：
 
   | 键 | 收起时 | 展开时 |
@@ -160,8 +202,20 @@ deck status       # 完整状态（全量 dump）
   | `r` / `q` | 刷新 / 退出 | 同左 |
 
   另有 `j`/`k`/`h`/`l` 四个 vim 键做同样的移动。
-- **展开行缩进一层放命令**（卸载 / 封面 / 维修），`←`/`→` 选、回车执行。
-  卸载仍会再问一次 y/N（不可恢复，且会顺带退出 Steam）。
+- **展开行缩进到名字列**（宽终端 14 列、窄终端 6 列），放五条命令：
+  **本体目录 / AppData / 卸载 / 封面 / 维修**，`←`/`→` 选、回车执行。
+  前两条在**最前**：它们无害且最常用，而回车展开后光标默认落在第一条 ——
+  老顺序里"回车、回车"就是卸载，手快就没了（卸载仍会再问一次 y/N）。
+  两条"目录"就是 `deck games dir|appdata <名字>`，只管两个目录、不判断引擎：
+  - **本体目录** = `~/.local/share/deckkit/games/<slug>/game`（游戏文件，也是 `run.sh` 启动时的工作目录）。
+  - **AppData** = `compatdata/<appid>/pfx/drive_c/users/steamuser/AppData`（Windows 侧用户目录）。
+  存档要么写在"exe 所在那一层"（引擎用相对路径），要么写在 Windows 侧
+  （`%APPDATA%`、`%LOCALAPPDATA%`、Unity 的 `LocalLow/<公司>/<产品>` 都在 AppData 下面）
+  —— 所以这两条就够覆盖。再往下细分是引擎的事，猜错了会指着个空目录，比多一次点击更糟。
+  两者都要在访达里打开，所以先保证家目录挂着：挂载点问 `mount` 表（Finder 撞名会挂成
+  `/Volumes/deck-1`，按配置里的 `MOUNT_POINT` 拼就会指着一个空目录），导出根读 files 的
+  `DECK_NFS_DIR`（改了也照样对）。没挂就先调 `deck files ensure`（挂载是 files 的活，
+  这里不重写一份）。
 - **像 htop 那样在"备用屏"里画**：每帧先 `\033[H\033[J` 回左上清屏再整屏重画 ——
   **顺序不能反**，反了的话 `\033[J` 是从旧光标位置清到屏尾，清不掉上一帧多出来的行，
   画面一变矮（收起展开行、列表变短）就会留下几行残影。
@@ -174,11 +228,13 @@ deck status       # 完整状态（全量 dump）
 
 ## 点开始没反应 / 起不来？先跑 `deck games fix`
 
-实测四个坑，`fix` 一次全查（前两个是"点了开始什么都没发生"，后两个是"窗口起来了但用不了"）：
+实测六个坑，`fix` 一次全查（前三个是"点了开始什么都没发生"，后三个是"窗口起来了但用不了"）：
 
 | 坑 | 症状 / 证据 | fix 做什么 |
 |---|---|---|
 | **主程序挑错了**：`find-game-exe` 按"最大的 exe"挑，而 Unity 游戏目录里的 `UnityCrashHandler32.exe`（923KB）比真主程序（640KB）还大 | 启动的是崩溃处理器 → 点开始**彻底没反应**（进程一闪而过） | 排除表加了 `crashhandler / crashreport / steamerrorreporter` 等；`fix` 重挑并重写 `run.sh` + `meta.tsv` |
+| **主程序挑成了"外壳"**：打包者放在根目录的 HSP3 / 启动器（几十～几百 KB，PE 里能看到 `OnionSoftware.hsp3.exe` + `ShellExecuteA`），只负责转去启动子目录里的真游戏 | 点开始什么都不发生，或只弹一个标题为 `Error` 的小窗（实测 137×82，`xwininfo` 抓得到） | `fix` 重挑主程序时**先跳过 HSP3 外壳**（`gamectl find-game-exe --skip-shell`），挑真主程序并明确告诉你换成了谁；整棵树里只有外壳时才退回原规则（别把真正的 HSP3 游戏判没） |
+| **Xalia 卡在启动路径**：Proton 11 的 `.NET` 无障碍桥，先于游戏被拉起，在这个 prefix 上崩 | Steam 日志 `~/.steam/steam/logs/console-linux.txt` 只有 `[Gamescope WSI] … explorer.exe` 和 `… xalia.exe`，之后一条 `Game: …` 都没有（DXVK 交换链一个都没建），几秒后 tracked process 全被移除；xalia 自己刷 `System.Runtime.InteropServices.COMException` | `run.sh` 里 `PROTON_USE_XALIA=0`（模板已自带，见 `write_launcher`）；安装器那条路径早就这么做 |
 | **repack 自带 Windows 版 DXVK**：游戏目录里的 `d3d11.dll`（2.6MB，配 `ShaderFixes/`） | Wine 的 dll 搜索顺序是"程序目录优先" → 这份 Windows dll 被加载 → Proton 下必崩（`Player.log`：`GfxDevice: creating device client` 之后 `Crash!!!` + 访问违例） | 把 `d3d11/dxgi/d3d10core/d3d12/d3d9.dll` 里 **>200KB 的**改名成 `<名字>.deckkit-off`（可逆），让 Proton 自带 DXVK 接管 |
 | **NW.js 关了 GPU**：MZ 官方默认的 `chromium-args` 就有 `--disable-gpu`，再叠一个 `--disable-software-rasterizer`（实测见到的写法还是畸形的 `=0`）之后，Chromium 连**软件 WebGL 都没了** | 窗口正常打开，正中显示 `Error / Your browser does not support WebGL.`（RPG Maker MZ 用 PixiJS，硬要 WebGL，没有就只给这一行） | 从 `package.json` 的 `chromium-args` 里**只摘掉** `--disable-gpu` / `--disable-gpu-compositing` / `--disable-software-rasterizer*`，其余（含 `--no-sandbox`）一行不动；原文件备份 `package.json.deckkit-orig`。摘掉后走 ANGLE → Wine 的 D3D11 → DXVK |
 | **macOS 中转留下的 NFD 文件名**：macOS 文件系统把名字存成 NFD（`ゾ` = `U+30BD` + `U+3099`），而游戏数据（`data/*.json`）里写的是 NFC（`U+30BE`） | 引擎按数据拼路径 → 404 → MZ 停在 `Failed to load audio/bgm/…`（实测：磁盘上叫 `Some Game 2BGM/A.D.END…`，数据要 `Some Game 2BGM/A.D.END…`）。**纯 ASCII 名字不受影响**，所以只挑带浊点的日文名犯，不看字节根本发现不了 | 跑 `deck/nfc-names.py` 把**整棵游戏目录**的名字规范化成 NFC（从最深的层往上改，先文件后目录），只改名字形式、不动内容；undo 表写在 deck 的 `/tmp/deckkit-nfc-undo.tsv` |
@@ -233,7 +289,7 @@ GameCanvas 1280x720，非黑像素 8.84%，中心像素 RGBA(69,57,82)  ← canv
 | `ffmpegsumo.dll` | **有** | 无（并进 nw.dll 了） |
 | `www/js/rpg_core.js` | 有（RPG Maker MV） | 有 |
 
-实测对照：`Some Game 1`（老，黑屏）vs `Some Game 14`（新，正常）判据完全相反。
+实测对照：`Some Game 1`（老，黑屏）vs `Some Game 19`（新，正常）判据完全相反。
 `deck games add` 装完会**自动检测并提示**（只提示，不拦、不改参数）：
 
 > ⚠ 检测到「RPG Maker MV、老 NW.js、ffmpegsumo」—— 这类在 Proton 下有黑屏先例
@@ -338,6 +394,59 @@ deck games fonts remove     # 整体还原
   副作用只有一个：这些 Windows 字体名现在指向中文（SC）字形，纯日文游戏看到的是
   同字不同形（源氏 vs 简体），不影响阅读。
 
+## 游戏信息存在哪（唯一事实源）
+
+**每个游戏一条记录：Deck 上 `~/deckkit/services/games/store/<slug>/meta.tsv`（key=value，
+一行一个键）**。这就是 deckkit 对这款游戏知道的全部 —— TUI 列表、`deck games ls`、
+`dir`/`appdata`/`cover`/`fix`/`rm` 全读它，装的时候一次写全。
+
+| 键 | 含义 |
+|---|---|
+| `name` | 显示名（安装器/主程序里读出来的，`deck games <名字>` 用它匹配） |
+| `slug` | 目录名与识别键（`slugify` 截断到 40 字符；**长度一变就会出现"同一个游戏两个目录"**） |
+| `appid` | Steam AppID：安装包式游戏由 Steam 算，免安装游戏是 `crc32(启动脚本路径+名字) \| 0x80000000`；它同时是 `compatdata/<appid>`、Steam 条目、封面文件名的锚点 |
+| `proton` | 用的 Proton 版本（`run.sh` 里写死，不靠 Steam 设置） |
+| `prefix` | `compatdata/<appid>`（**注意不是 `pfx` 子目录**；它走的是 `.steam/steam` 那个绝对符号链接，从 Mac 侧看是断的 → 要拼 Mac 路径就用 appid 现拼） |
+| `launcher` | `~/.local/share/deckkit/games/<slug>/run.sh` |
+| `game_exe` / `game_dir` | 主程序 / 本体目录（`deck games dir` 打开的那个；免安装游戏卸载时删的对象） |
+| `portable` | `1` = 免安装（拷进去的），装安装器的记录没有这个键 |
+| `source_dir` | 装的时候从 Mac 哪个目录拷来的（排查"装错版本"用） |
+| `size` / `prefix_size` | 体积（TUI 那一列；免安装游戏看 `size`，装安装器的看 `prefix_size`） |
+| `installed_at` | 安装时间（TUI 默认排序的键） |
+
+**没有** `engine=` 之类的字段，也不打算加：两个目录（本体、AppData）都能从
+`game_dir` 和 `appid` 直接拼出来，多存一个"引擎"只是多一份会过期的信息（见《两个目录》）。
+
+**TUI 之外还有两处改动**（`deck games add` 的收尾）：`~/.local/share/applications/deckkit-<slug>.desktop`
+与 `userdata/*/config/shortcuts.vdf`（Steam 条目）。改 slug 或删游戏时三处要一起动 ——
+`deck games rm` 就是这么做的。
+
+## 两个目录（本体 / AppData）
+
+存档位置**只分两大类**，所以路径也就两个，不需要判断引擎：
+
+| 目录 | 路径 | 什么时候用 |
+|---|---|---|
+| **本体目录** | `~/.local/share/deckkit/games/<slug>/game` | 引擎用**相对路径**写存档时（SRPG Studio 的 `Save/`、RPG Maker MV 的 `www/save/`、WOLF 的 `SaveData/`…），文件就在 exe 旁边 |
+| **AppData** | `compatdata/<appid>/pfx/drive_c/users/steamuser/AppData` | 引擎写 **Windows 侧**时（`%APPDATA%`＝`AppData/Roaming`、`%LOCALAPPDATA%`＝`AppData/Local`、Unity 的 `AppData/LocalLow/<公司>/<产品>`） |
+
+```bash
+deck games dir <名字>        # 打开本体目录
+deck games appdata <名字>    # 打开 AppData
+```
+
+为什么**不**做"引擎 → 存档具体位置"的细分表：那要多认十几种引擎，而且判错了会
+把你指到一个空目录上 —— 比"多点一层"更糟。这两条路的上一层都是确定的，剩下的一层
+（`LocalLow/<公司>/<产品>`、`www/save`…）在访达里点一下就进去了。
+`--engine` 之类的东西一律不做；真要细分，就在访达里往下点。
+
+拼路径的两个注意点：
+
+- **prefix 用 `appid` 现拼，不读 `meta.tsv` 的 `prefix`** —— 那里记的是 `.steam/steam/...`，
+  那是个**绝对符号链接**，从 Mac 侧看是断的（指向 Mac 上不存在的 `/home/deck`）。
+- **还没启动过的游戏没有 `AppData`**（Proton 第一次跑才建 prefix）。这时会明说
+  "这款游戏没启动过"，而不是给你一个不存在的路径。
+
 ## 已知边界
 
 - **Deck 要在桌面模式**才能看到安装向导 —— 服务会自动切过去，不用你手动切。
@@ -355,6 +464,20 @@ deck games fonts remove     # 整体还原
   `none`，DXVK 一行都不打（实测：明明已经渲染出窗口、15% CPU，日志里只有 2 行）。要看窗口/CPU。
 - **`steam -applaunch <非 Steam 快捷方式的 appid>` 在本机不工作**（`AppError_9`，连已知能玩的
   OpenTTD 也一样）—— 别拿它当验证手段，验证就直接跑 `run.sh`，或去库里点。
+- **`open` 打不开「NFC 形态」的目录名 —— macOS + NFS 的硬限制**（实测：Some Game 2 系列那
+  6 个游戏目录）。macOS 的 `open`/LaunchServices 会把路径**正规化成 NFD** 再去查，而这个
+  NFS 挂载是**逐字节**比较的：磁盘上存 NFC（`終曲` 里的 `ゾ` 是一个码位）时 `open` 直接报
+  `does not exist`，而 `[ -d ]`/`ls`/`rsync` 全都正常（它们按字节找，所以看不出问题）。
+  file URL、符号链接、AppleScript 的 `POSIX file` 都试过 —— 全走同一条正规化，绕不过去
+  （在挂载点上造一个 NFD 名字的目录，`open` 就成功了，这是判据）。所以 `deck games dir`
+  遇到这种情况会**退到最深的纯 ASCII 祖先**并告诉你点进哪一层，而不是留一句"打不开"
+  （`deck games appdata` 不受影响：那条路全是 ASCII）。
+  **这段是"防御性补丁"，按 §8《根因优先》登记为"决定不修"**：根治要把这些目录名改成 NFD
+   形态，但那是一次数据迁移（`games/<slug>`、`store/<slug>`、`meta.tsv` 的 4 个路径键、
+   `run.sh` 里两处绝对路径、`store` 的桌面项、Steam 条目的 `Exe`/`StartDir` 全要跟着动），
+   做错会点不开游戏 —— 而现在的代价只是**多点一层**。收益不值这个风险，故不做。
+   （真要做的话步骤是：备份 `shortcuts.vdf` → 改名 → 重写 meta/run.sh → 重登记条目 →
+   `deck games dir` 必须**直接**打开 → 启动一次确认。）
 - **从 ssh 手工拉起 `run.sh` 要带桌面会话的环境**（`LANG`、`WAYLAND_DISPLAY`、`DISPLAY`、
   `XAUTHORITY`…；从 plasmashell 的 `/proc/<pid>/environ` 里取）。Steam 拉起时天然就有，
   `run.sh` 里还给 `LANG` 兜了个底。

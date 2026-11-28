@@ -1,0 +1,30 @@
+# ============================================================
+#  deckkit / files —— 开机自愈单元（系统级，root）
+#
+#  nfs-utils 的 nfs-server.service 自己不会写 /etc/exports，也不会放行
+#  firewalld 的低端口；而这两样恰好是 SteamOS 更新最先带走的东西。
+#  这个 oneshot 排在 nfs-server 之前，把它们补回去（脚本幂等）：
+#     @DECK_HOME@/deckkit/bin/nfs-restore.sh <导出目录> <客户端网段>
+#
+#  @DECK_HOME@ / @EXPORT_DIR@ / @CLIENT_NET@ 由 provision-root.sh 用 sed 换成
+#  实际配置（deck 的家目录、导出目录、客户端网段）。
+#  手动触发：sudo systemctl start deckkit-nfs-restore
+#  看日志：  journalctl -u deckkit-nfs-restore -b
+# ============================================================
+[Unit]
+Description=deckkit/files：开机补回 NFS 导出与防火墙放行
+# 不要 DefaultDependencies=no：脚本里要调 systemctl / firewall-cmd，
+# 早于 dbus 起来跑会白跑。正常依赖 + 排在 nfs-server 之前就够。
+After=local-fs.target
+Before=nfs-server.service
+ConditionPathIsDirectory=@EXPORT_DIR@
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@DECK_HOME@/deckkit/bin/nfs-restore.sh "@EXPORT_DIR@" "@CLIENT_NET@"
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

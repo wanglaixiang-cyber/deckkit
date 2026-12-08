@@ -8,6 +8,9 @@
 #    deck games add <主程序.exe>  免安装游戏：**你指主程序**，游戏目录按它所在那一层定位（--root 可挪）
 #    deck games cover <名字|all>  生成竖版封面 + 横版头图，写进 Steam 的 grid 目录
 #    deck games fix <名字|all>    维修：重挑主程序（排除 CrashHandler）+ 挪开游戏自带的 Windows 版 DXVK
+#                                 + 修 locale（汉化版 Game.ini 的 GBK Title）+ 登记 RTP
+#    deck games rtp install|status  RPG Maker 的 RTP：Deck 上共享一份，各 prefix 只登记注册表
+#    deck games rename <现名> <新名>  只改显示名（Steam 条目 + meta），appid/prefix/存档都不动
 #    deck games rm <名字>     卸载：Steam 列表条目 + 游戏本体（目录/prefix），一次清掉
 #    deck games dir <名字>     在访达里打开本体目录（游戏文件 + 启动的工作目录）
 #    deck games appdata <名字> 在访达里打开 AppData（Windows 侧用户目录；存档另一半在这里）
@@ -207,17 +210,208 @@ ensure_session() {
 # 之前用本地 $HOME 结果把 Mac 路径写进了 meta 和 Steam 条目的 Exe（点开无效，实测踩过）。
 launcher_path() { printf '/home/deck/.local/share/deckkit/games/%s/run.sh' "$1"; }
 
+# 封面上的字：显示名可能带原文括号（`Some Game 14`）—— 整串压上去
+# 既挤又和原图里的原名重复，所以只取括号前那段。全角/半角括号都认。
+cover_title_of() {   # <显示名>
+  local n="${1:-}" t
+  t="${n%%（*}"
+  [ "$t" = "$n" ] && t="${n%%(*}"
+  t="$(printf '%s' "$t" | sed 's/[[:space:]]*$//')"   # 半角括号前面常留一个空格
+  [ -n "$t" ] && printf '%s' "$t" || printf '%s' "$n"
+}
+
+# 文件名的「门禁」：只有带 `cover-`（或 `封面-`）前缀的图才有权改游戏名 ——
+# 和安装器同一套判据。没前缀 = 只是一张图，名字不许动（见 cover_adopt_file）。
+cover_prefix_name() {   # <文件名或路径> → 前缀后面那串（不带扩展名）；没前缀就空
+  local f low stem
+  f="$(basename "${1:-}")"
+  low="$(printf '%s' "$f" | tr 'A-Z' 'a-z')"
+  case "$low" in
+    cover-*|封面-*) ;;
+    *) return 0 ;;
+  esac
+  stem="${f#*-}"
+  stem="${stem%.*}"
+  printf '%s' "$stem"
+}
+
+# 统一成 PNG：约定里封面就是 `.png`，Steam 的 grid 图也只吃 png/jpg。
+# webp / tiff / bmp 一律在 Deck 上原地转一份 PNG（Deck 自带 ffmpeg），转完删原文件，
+# 连带删掉 Finder 走 SMB/NFS 拷进来时留下的 `._同名` 影子文件。
+cover_normalize_ext() {   # <Deck 上的路径> → 打印最终路径
+  local p="${1:-}" ext target side
+  [ -n "$p" ] || return 0
+  ext="$(printf '%s' "${p##*.}" | tr 'A-Z' 'a-z')"
+  case "$ext" in png|jpg|jpeg) printf '%s' "$p"; return 0 ;; esac
+  target="${p%.*}.png"
+  side="$(dirname "$p")/._$(basename "$p")"
+  if rsh "ffmpeg -loglevel error -y -i \"$p\" \"$target\" && test -s \"$target\" && rm -f \"$p\" \"$side\"" 2>/dev/null; then
+    dim "  封面转 PNG：$(basename "$p") → $(basename "$target")" >&2
+    printf '%s' "$target"
+  else
+    warn "转 PNG 失败，保留原文件：$(basename "$p")" >&2
+    printf '%s' "$p"
+  fi
+}
+
+# 没前缀的图「收编」成本游戏的封面文件：**原地改名**成 `cover-<当前游戏名>.<ext>`。
+# 为什么改文件而不是只记一笔：这样游戏目录里永远只有一份、命名规范的封面，
+# 重装（deck games add）时安装器一眼就能认出来，不用再挑一次。
+cover_adopt_file() {   # <slug> <Deck 上的图片路径> → 打印最终路径
+  local slug="$1" src="$2" base dir ext name target
+  [ -n "$src" ] && [ -n "$(cover_prefix_name "$src")" ] && { printf '%s' "$src"; return 0; }
+  base="$(basename "$src")"; dir="$(dirname "$src")"; ext="${base##*.}"
+  name="$(mget "$slug" name)"
+  [ -n "$name" ] || { printf '%s' "$src"; return 0; }
+  target="$dir/cover-${name}.${ext}"
+  [ "$src" = "$target" ] && { printf '%s' "$src"; return 0; }
+  # 提示走 stderr：这个函数的**返回值**是路径，stdout 只能有它一个
+  # （踩过：dim 打到 stdout，调用方 $(...) 收到的是整句提示，报"找不到图片"）
+  if rsh "mv -f \"$src\" \"$target\" && rm -f \"$dir/._$base\"" 2>/dev/null; then
+    dim "  图片按约定改名：${base} → $(basename "$target")" >&2
+    printf '%s' "$target"
+  else
+    warn "图片改名失败（目录只读？）：$base —— 这次仍用它当封面" >&2
+    printf '%s' "$src"
+  fi
+}
+
+# —————————— 封面约定（装的时候自动认，不用事后再挑） ——————————
+# 把封面图放在**主程序同级**，文件名这样写：
+#     cover-<显示名>.png          → 这张图当封面，Steam 里显示的名字就是 <显示名>
+#     cover.png                   → 只当封面，名字还是目录名/--name
+# 前缀也认中文的「封面-」「封面」；扩展名 png/jpg/jpeg/webp/tif/tiff/bmp 都行
+# （非 png/jpg 在画封面时会自动转 PNG，原图不用你转）。
+# 为什么用这个名字：文件名本身就是显示名，省掉"装完再改名 + 再选图"两步；
+# 而且 `cover-` 是给脚本看的标记，不会和游戏自带的 title.jpg / package.png 混在一起。
+# 不满意随时用 `deck games` 的「封面」重选（那条路走游戏目录里的任意图）。
+cover_hint_of_dir() {   # <本地目录> → "<图片绝对路径>\t<显示名>"
+  local d="${1:-}" f low stem
+  [ -d "$d" ] || return 0
+  # 带名字的优先；没有就用不带名字的。只认这一层（主程序同级）。
+  f="$(ls -1 "$d" 2>/dev/null | LC_ALL=C sort | grep -iE '^(cover|封面)-.+[.](png|jpe?g|webp|tiff?|bmp)$' | head -1)"
+  [ -n "$f" ] || f="$(ls -1 "$d" 2>/dev/null | LC_ALL=C sort | grep -iE '^(cover|封面)[.](png|jpe?g|webp|tiff?|bmp)$' | head -1)"
+  [ -n "$f" ] || return 0
+  low="$(printf '%s' "$f" | tr 'A-Z' 'a-z')"
+  stem=""
+  case "$low" in
+    cover-*|封面-*) stem="${f#*-}" ;;     # 去掉 cover- / 封面-
+  esac
+  stem="${stem%.*}"
+  printf '%s\t%s\n' "$d/$f" "$stem"
+}
+
+# —————————— RPG Maker 的两个「点开始什么都不发生」 ——————————
+# locale 和 RTP 都不是 deckkit 造的，但都是这类游戏在 Deck 上起不来的头号原因，
+# 而且判据全在游戏目录里、装的时候零成本可查，所以在这里一次判掉：
+#
+# ① locale。RPG Maker VX Ace 的 Game.ini 是 ANSI 的（汉化版里 Title 是 GBK 字节），
+#    RGSS300.dll 启动时按当前 ANSI 代码页读它做自校验。Wine 的代码页跟着 LANG 走：
+#    LANG=C.UTF-8 → 代码页 65001 → GBK 那串字节解不开 → 判「文件被改过」→
+#    弹 "File corrupted ! Please run a virus-check, then reinstall the application."，
+#    点掉就退出。**实测 Some Game 14**：同一份文件，LANG=C.UTF-8 弹这个框、
+#    LANG=zh_CN.UTF-8（代码页 936）直接进标题画面（中文菜单「新的游戏/继续游戏」）。
+#    —— 所以 locale 必须**按游戏**定，不能一律 C.UTF-8。
+# ② RTP。Game.ini 里写了 RTP=RPGVXAce 的游戏，VX Ace 启动时先查
+#    HKLM\Software\Wow6432Node\Enterbrain\RGSS3\RTP\<名字> 指的目录在不在；
+#    不在就弹 "RPGVXAce RTP is required to run this game."（同样是点掉就退出）。
+#    实测就是在 ① 修好之后立刻撞上的下一道门。RTP 是**每个 prefix 一条注册表项**，
+#    所以文件在 Deck 上共享一份就够 —— 见 cmd_rtp / gamectl 的 rtp-register。
+
+# Game.ini 的 Title 字节 → 该给 Wine 什么 locale。
+# 先看是不是合法 UTF-8；不是就按 GBK / Shift-JIS 各解一遍，谁解出来「不像乱码」就选谁。
+# 把 GBK 当 Shift-JIS 解，典型结果是满屏半角片假名（ｱｻﾄﾞ…）—— 最好认的乱码特征。
+INI_LANG_PY='
+import sys
+raw = sys.stdin.buffer.read()
+hint = sys.argv[1] if len(sys.argv) > 1 else ""
+title = b""
+for line in raw.splitlines():
+    s = line.strip()
+    if s.lower().startswith(b"title="):
+        title = s[6:].strip()
+        break
+if not title:
+    print("C.UTF-8"); sys.exit()
+try:
+    title.decode("utf-8"); print("C.UTF-8"); sys.exit()
+except UnicodeDecodeError:
+    pass
+best = None
+for enc, loc in (("gbk", "zh_CN.UTF-8"), ("cp932", "ja_JP.UTF-8")):
+    try:
+        t = title.decode(enc)
+    except UnicodeDecodeError:
+        continue
+    hw = sum(1 for c in t if "\uff61" <= c <= "\uff9f")     # 半角片假名 = 读错的典型
+    kana = sum(1 for c in t if "\u3040" <= c <= "\u30ff")
+    cjk = sum(1 for c in t if "\u4e00" <= c <= "\u9fff")
+    other = len(t) - hw - kana - cjk
+    score = cjk * 2 + kana * 2 - hw * 4 - other * 3
+    if loc.startswith("zh") and ("汉化" in hint or "中文" in hint):
+        score += 4
+    if best is None or score > best[0]:
+        best = (score, loc)
+print(best[1] if best else "C.UTF-8")
+'
+
+# Game.ini 在哪（主程序所在那一层）。本地路径原样返回，Deck 路径也原样返回，
+# 调用方靠 /home/deck 前缀区分该在哪儿读 —— 别在 Mac 上猜 Deck 路径。
+ini_path_of() {   # <主程序路径（本地或 /home/deck/...）>
+  local exe="${1:-}" dir
+  [ -n "$exe" ] || return 0
+  dir="$(dirname "$exe")"
+  case "$exe" in
+    /home/deck/*)
+      rsh "f=\$(ls \"$dir\"/[Gg]ame.ini 2>/dev/null | head -1); [ -n \"\$f\" ] && printf '%s' \"\$f\"" ;;
+    *)
+      ls "$dir"/[Gg]ame.ini 2>/dev/null | head -1 ;;
+  esac
+}
+
+ini_lang() {   # <ini 路径> [名字提示] → C.UTF-8 / zh_CN.UTF-8 / ja_JP.UTF-8
+  local ini="${1:-}" hint="${2:-}"
+  [ -n "$ini" ] || { printf 'C.UTF-8'; return 0; }
+  if [ "${ini#/home/deck/}" != "$ini" ]; then
+    rsh "cat \"$ini\"" 2>/dev/null | python3 -c "$INI_LANG_PY" "$hint"
+  else
+    python3 -c "$INI_LANG_PY" "$hint" < "$ini"
+  fi
+}
+
+# Game.ini 里 RTP= 的值（RPGVXAce / RPGVX / RPGXP…），没写就空
+rtp_name_of_ini() {   # <ini 路径（本地或 /home/deck/...）>
+  local ini="${1:-}"
+  [ -n "$ini" ] || return 0
+  if [ "${ini#/home/deck/}" != "$ini" ]; then
+    rsh "sed -n 's/^[Rr][Tt][Pp]=//p' \"$ini\" 2>/dev/null | head -1 | tr -d '\\r'"
+  else
+    sed -n 's/^[Rr][Tt][Pp]=//p' "$ini" 2>/dev/null | head -1 | tr -d '\r'
+  fi
+}
+
 write_launcher() {   # 在 Deck 上写启动脚本（Steam 快捷方式的 Exe 指向它）
-  local slug="$1" appid="$2" proton="$3" gamedir="$4" gameexe="$5" name="$6"
+  local slug="$1" appid="$2" proton="$3" gamedir="$4" gameexe="$5" name="$6" lang="${7:-C.UTF-8}"
+  # locale 那一行：默认仍是「Steam 给什么用什么，没人给就 C.UTF-8」（老行为，不动）；
+  # 判出这款游戏要特定 locale 时才**强制写死** —— 因为 Steam 在 Gaming 模式下自己会带
+  # 一个 UTF-8 的 LANG（en_US.UTF-8 之类），${LANG:-…} 那种兜底根本兜不到它。
+  local langline
+  if [ "${lang:-C.UTF-8}" = "C.UTF-8" ]; then
+    langline='export LANG="${LANG:-C.UTF-8}"'
+  else
+    langline="export LANG=\"${lang}\"
+export LC_ALL=\"${lang}\""
+  fi
   rsh "mkdir -p \"\$HOME/.local/share/deckkit/games/$slug\""
   ssh "${SSH_OPTS[@]}" "$DECK_SSH" "cat > \"\$HOME/.local/share/deckkit/games/$slug/run.sh\"" <<EOF
 #!/usr/bin/env bash
 # deckkit games: $name  （deckkit 自动生成，别手改；要改就重跑 deck games add）
-# LANG 兜底：Deck 上目录名可能是日文/中文，而 wine 需要一个 UTF-8 的 locale 才认这些
-# 路径 —— 实测 LANG 没设时 game.exe 起得来、DXVK 一个交换链都不建（窗口永不出现），
-# 设成 C.UTF-8（不挑语言，只要求 UTF-8）就正常渲染。Steam 启动时本来就有 LANG，
-# 这里只补"没人给它"的情况。
-export LANG="\${LANG:-C.UTF-8}"
+# locale：这一行是**按这款游戏判出来的**（见 Mac 侧 service 里 write_launcher 上方的
+# 说明），别一律改成 C.UTF-8 —— 汉化版 VX Ace 的 Game.ini 是 GBK 的，UTF-8 代码页下
+# RGSS300.dll 自校验会判 "File corrupted !" 然后直接退出（实测 Some Game 14）。
+# C.UTF-8 的用处是「不挑语言，但必须是 UTF-8」：Deck 上的目录名带中文/日文时，
+# 没有 UTF-8 的 locale，wine 起得来但一个交换链都不建（窗口永不出现）。
+$langline
 # UnityDoorstop/BepInEx：Wine 对 winhttp 默认走 builtin，游戏目录里那个代理型
 # winhttp.dll 根本不会被加载 —— BepInEx 连日志都不写，汉化/插件静默失效
 # （实测 轮回电车：装了 BepInEx+AutoTranslator，LogOutput.log 停在打包那天）。
@@ -276,7 +470,7 @@ installer_fingerprint() {   # 在二进制里找安装器自己的招牌字符�
 # 判据全在**文件布局**上，`ls` 就能看出来，**装的时候零成本可查**：
 #   老版 NW.js: 有 nw.pak + ffmpegsumo.dll，**没有** nw.dll / nw_100_percent.pak
 #   新版 NW.js: 有 nw.dll + nw_100_percent.pak，没有 ffmpegsumo.dll（已并进去）
-# 实测对照：Some Game 1（老，黑屏）vs Some Game 19（新，正常）判据完全相反。
+# 实测对照：Some Game 1（老，黑屏）vs Some Game 23（新，正常）判据完全相反。
 #
 # 注意分寸：这只是**风险标签，不是结论** —— 老 NW.js 不必然黑屏（deckkit 里
 # 别的老引擎游戏就没事），黑不黑是「老 NW.js × Proton × 合成路径」的组合结果。
@@ -560,6 +754,17 @@ cmd_add_dir() {
   local base name slug
   base="$(basename "$dir")"
   name="${want:-$base}"
+
+  # 主程序同级有没有 cover-<显示名>.<图>？有就用它定名字和封面（--name 仍然优先）
+  local exedir="$dir" hint hint_src hint_stem
+  case "${exeopt:-}" in */*) exedir="$dir/${exeopt%/*}" ;; esac
+  hint="$(cover_hint_of_dir "$exedir")"
+  [ -n "$hint" ] || hint="$(cover_hint_of_dir "$dir")"
+  hint_src="${hint%%$'\t'*}"; hint_stem="${hint#*$'\t'}"
+  [ "$hint" = "" ] && { hint_src=""; hint_stem=""; }
+  if [ -z "$want" ] && [ -n "$hint_stem" ]; then
+    name="$hint_stem"
+  fi
   slug="$(slugify "$name")"
   [ -n "$slug" ] || die "无法从目录名推断名字，用 --name 指定"
 
@@ -569,7 +774,8 @@ cmd_add_dir() {
   local pfx="/home/deck/.steam/steam/steamapps/compatdata/$appid"
 
   hdr "免安装游戏"
-  ok "名字 ${name}（slug ${slug}）"
+  ok "名字 ${name}（slug ${slug}）${hint_stem:+　← 取自封面文件名 $(basename "${hint_src:-}")}"
+  [ -n "$hint_src" ] && [ -z "$hint_stem" ] && ok "封面 cover.$(basename "$hint_src" | sed 's/.*\.//')（只当封面，不改名字）"
   ok "appid ${appid}（= crc32(\"启动脚本\"+名字)，和 Steam 的算法一致）"
 
   hdr "拷到 Deck"
@@ -622,7 +828,14 @@ cmd_add_dir() {
   fi
   local gamedir; gamedir="$(dirname "$gameexe")"
   nwjs_warn_if_risky "$gamedir" "$slug"
-  write_launcher "$slug" "$appid" "$proton" "$gamedir" "$gameexe" "$name" || die "写启动脚本失败"
+
+  # locale / RTP：判据都在 Game.ini 里（为什么判，见 write_launcher 上方那段）
+  local ini lang rtp
+  ini="$(ini_path_of "$gameexe")"
+  lang="$(ini_lang "$ini" "$name")"
+  rtp="$(rtp_name_of_ini "$ini")"
+  [ "$lang" = "C.UTF-8" ] || ok "locale ${lang}：Game.ini 的 Title 不是 UTF-8，Wine 的代码页得对得上它"
+  write_launcher "$slug" "$appid" "$proton" "$gamedir" "$gameexe" "$name" "$lang" || die "写启动脚本失败"
 
   ssh "${SSH_OPTS[@]}" "$DECK_SSH" "cat > \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" <<EOF
 name=$name
@@ -634,6 +847,8 @@ launcher=$launcher
 game_exe=$gameexe
 game_dir=$gdir
 portable=1
+lang=$lang
+rtp=$rtp
 source_dir=$dir
 size=$(gctl size "$gdir")
 prefix_size=$(gctl size "$pfx")
@@ -641,6 +856,7 @@ installed_at=$(date '+%Y-%m-%d %H:%M:%S')
 EOF
   ok "记录已写入"
   winfonts_prefix_hook "$appid"
+  rtp_settle "$appid" "$rtp" "$slug"
   dim "  启动方式：${launcher}（不走 Steam 也能起）"
   if [ "$noshortcut" = 1 ]; then
     dim "  按 --no-shortcut 跳过 Steam 登记；要登记随时跑：deck games shortcut ${slug}"
@@ -648,7 +864,21 @@ EOF
     hdr "登记进 Steam「非 Steam 游戏」"
     if [ "$no_session" = 1 ]; then cmd_shortcut "$slug" --no-session; else cmd_shortcut "$slug"; fi \
       || warn "自动登记失败，装完后手动跑：deck games shortcut ${slug}"
-    [ "$nocover" = 1 ] || cmd_cover "$slug" --quiet || warn "封面没生成（不影响游戏）：deck games cover ${slug}"
+    # 装完的封面：主程序同级那份 cover-<名字>.<图> 优先（用户自己准备的那张），
+    # 没有再退回"用主程序图标排版"。
+    local hint_deck=""
+    [ -n "$hint_src" ] && hint_deck="$gdir/${hint_src#"$dir"/}"
+    # 封面文件统一 PNG（源目录给的 webp/tiff 在 Deck 上就地转，不动你 Mac 上的原件）
+    [ -n "$hint_deck" ] && hint_deck="$(cover_normalize_ext "$hint_deck")"
+    if [ "$nocover" = 1 ]; then
+      :
+    elif [ -n "$hint_deck" ] && rsh "test -f \"$hint_deck\"" 2>/dev/null; then
+      dim "  封面：$(basename "$hint_deck")（主程序同级，按约定认的）"
+      cmd_cover "$slug" --image "$hint_deck" --image-auto --quiet \
+        || warn "封面没生成（不影响游戏）：deck games cover ${slug}"
+    else
+      cmd_cover "$slug" --quiet || warn "封面没生成（不影响游戏）：deck games cover ${slug}"
+    fi
     dim "  切回 Gaming 模式就能在库里看到它（steamosctl switch-to-game-mode，或自己切）"
   fi
 }
@@ -707,7 +937,24 @@ cmd_finish() {
   local gamedir; gamedir="$(dirname "$gameexe")"
   nwjs_warn_if_risky "$gamedir" "$slug"
   local launcher; launcher="$(launcher_path "$slug")"
-  write_launcher "$slug" "$appid" "$proton" "$gamedir" "$gameexe" "$name" || die "写启动脚本失败"
+
+  # 安装器那条路也一样认封面约定：装出来的目录里有 cover-<显示名>.<图> 就按它改名 + 当封面
+  # （这时 appid 还没定死，改名字零成本）
+  local hint_file="" hint_stem=""
+  hint_file="$(rsh "ls -1 \"$gamedir\" 2>/dev/null | LC_ALL=C sort | grep -iE '^(cover|封面)-.+[.](png|jpe?g|webp|tiff?|bmp)$' | head -1" 2>/dev/null)"
+  if [ -n "$hint_file" ]; then
+    local low_h; low_h="$(printf '%s' "$hint_file" | tr 'A-Z' 'a-z')"
+    case "$low_h" in cover-*|封面-*) hint_stem="${hint_file#*-}" ;; esac
+    hint_stem="${hint_stem%.*}"
+    [ -n "$hint_stem" ] && { name="$hint_stem"; ok "名字取自封面文件名：${name}"; }
+  fi
+  # locale / RTP：判据都在 Game.ini 里（为什么判，见 write_launcher 上方那段）
+  local ini lang rtp
+  ini="$(ini_path_of "$gameexe")"
+  lang="$(ini_lang "$ini" "$name")"
+  rtp="$(rtp_name_of_ini "$ini")"
+  [ "$lang" = "C.UTF-8" ] || ok "locale ${lang}：Game.ini 的 Title 不是 UTF-8，Wine 的代码页得对得上它"
+  write_launcher "$slug" "$appid" "$proton" "$gamedir" "$gameexe" "$name" "$lang" || die "写启动脚本失败"
   ssh "${SSH_OPTS[@]}" "$DECK_SSH" "cat > \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" <<EOF
 name=$name
 slug=$slug
@@ -717,6 +964,8 @@ prefix=$pfx
 launcher=$launcher
 game_exe=$gameexe
 setup=$(basename "${exe:-setup.exe}")
+lang=$lang
+rtp=$rtp
 installed_at=$(date '+%Y-%m-%d %H:%M:%S')
 new_files=$nnew
 mod_files=$nmod
@@ -724,6 +973,12 @@ prefix_size=$(gctl size "$pfx")
 EOF
   ok "记录已写入"
   winfonts_prefix_hook "$appid"
+  rtp_settle "$appid" "$rtp" "$slug"
+  if [ -n "$hint_file" ]; then
+    local hf; hf="$(cover_normalize_ext "$gamedir/$hint_file")"
+    cmd_cover "$slug" --image "$hf" --image-auto --quiet \
+      || warn "封面没生成（不影响游戏）：deck games cover ${slug}"
+  fi
   dim "  启动方式：${launcher}（不走 Steam 也能起）"
   dim "  想在 Steam 里也有一条游戏入口：deck games shortcut $slug"
   drop_staging "$slug"
@@ -1679,6 +1934,109 @@ sys.stdout.write("\n".join(out) + "\n")
     IFS= read -rsn1 -t 60 ans || true
   }
 
+  # ── 选封面图（列表里按「封面」时先出这个）──
+  # 图从**游戏目录**里找（png/jpg/tiff/bmp/webp，3 层以内），先浅后深、同层按体积降序 ——
+  # 宣传图一般就放在根目录、而且体积最大，实测 Some Game 17 的 Some Game 17.tiff 就在根上。
+  # 选中即用；显示名跟着文件名走（去掉扩展名），所以文件名本身就是想要的中文名。
+  PICKED_IMG=""
+  pick_image() {   # <slug>
+    local slug="$1" gdir rows
+    gdir="$(rsh "sed -n 's/^game_dir=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)"
+    [ -n "$gdir" ] || gdir="$(dirname "$(rsh "sed -n 's/^game_exe=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)")"
+    if [ -z "$gdir" ]; then
+      warn "这条记录没有游戏目录"
+      return 1
+    fi
+    printf '\033[H\033[2J  %s正在找 %s 里的图片…%s\n' "$C_DIM" "$(basename "$gdir")" "$C_RST"
+    # 排序在**本地**做（远端 `sort -t $(printf '\t')` 会被 ssh 那层 shell 吃掉分隔符，
+    # 报 "multi-character tab" —— 实测踩过）：先浅后深、同一层体积大的在前。
+    rows="$(rsh "find \"$gdir\" -maxdepth 3 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.tif' -o -iname '*.tiff' -o -iname '*.bmp' -o -iname '*.webp' \) -printf '%d\\t%s\\t%p\\n' 2>/dev/null | head -200" 2>/dev/null \
+      | sort -t "$(printf '\t')" -k1,1n -k2,2nr | head -40)"
+    if [ -z "$rows" ]; then
+      tui_leave
+      printf '\n  游戏目录里没找到图片（png/jpg/tif/bmp/webp 都算，3 层以内）。\n'
+      printf '  放一张进去再来：%s\n' "$gdir"
+      wait_key "按任意键回到列表"
+      tui_enter
+      return 1
+    fi
+    local paths=() bytes=()
+    local d sz p
+    while IFS=$'\t' read -r d sz p; do
+      [ -n "$p" ] || continue
+      paths+=("$p"); bytes+=("$sz")
+    done <<< "$rows"
+    # 最前面多一行「不选图，用主程序图标重新排版」—— 保留原来那条路。
+    # 放最前面而不是末尾：图一多（实测这款有 40 张特效 png），放末尾就永远要翻页才看得见。
+    local n=$(( ${#paths[@]} + 1 )) sel=1 last=-1 key rest c
+    LINES=24; COLS=80
+    while :; do
+      if [ "$sel" != "$last" ]; then
+        tui_size
+        [ "$LINES" -lt 8 ] && LINES=8
+        [ "$COLS" -lt 40 ] && COLS=40
+        local buf=$'\033[H\033[J'
+        buf+="${C_B}  deckkit · 选择封面图${C_RST}"$'\033[K\n'
+        buf+="$(tui_cut "$COLS" '───────────────────────────────────────────────')"$'\033[K\n'
+        buf+="  ${C_DIM}选中这张做封面。名字只跟着带 cover- 前缀的图走；普通图会被改名成 cover-<当前游戏名>${C_RST}"$'\033[K\n'
+        local h=$(( LINES - 6 ))
+        [ "$h" -lt 1 ] && h=1
+        local start=0
+        if [ "$n" -gt "$h" ]; then start=$(( sel - (h - 1) / 2 )); fi
+        [ "$start" -lt 0 ] && start=0
+        local end=$(( start + h ))
+        [ "$end" -gt "$n" ] && end=$n
+        local i="$start" rel
+        while [ "$i" -lt "$end" ]; do
+          if [ "$i" = 0 ]; then
+            # 第 0 行：不选图
+            if [ "$i" = "$sel" ]; then
+              buf+="▶ $(tui_cut $(( COLS - 2 )) "不选图 · 用主程序图标重新排版")"$'\033[K\n'
+            else
+              buf+="  $(tui_cut $(( COLS - 2 )) "不选图 · 用主程序图标重新排版")"$'\033[K\n'
+            fi
+            i=$(( i + 1 ))
+            continue
+          fi
+          local pi=$(( i - 1 ))
+          rel="${paths[$pi]#"$gdir"/}"
+          if [ "$i" = "$sel" ]; then
+            buf+="▶ $(tui_pad $(( COLS - 12 )) "$(tui_cut $(( COLS - 12 )) "$rel")") $(tui_pad_l 8 "$(deckkit_human "${bytes[$pi]}")")"$'\033[K\n'
+          else
+            buf+="  $(tui_pad $(( COLS - 12 )) "$(tui_cut $(( COLS - 12 )) "$rel")") $(tui_pad_l 8 "$(deckkit_human "${bytes[$pi]}")")"$'\033[K\n'
+          fi
+          i=$(( i + 1 ))
+        done
+        buf+="$(tui_cut "$COLS" '───────────────────────────────────────────────')"$'\033[K\n'
+        buf+="  ${C_DIM}↑↓ 选 · 回车 用这张 · Esc 取消${C_RST}"$'\033[K'
+        printf '%s' "$buf"
+        last="$sel"
+      fi
+      IFS= read -rsn1 key || break
+      if [ "$key" = $'\033' ]; then
+        rest=""
+        while IFS= read -rsn1 -t 1 c; do
+          rest="$rest$c"
+          case "$c" in [A-Za-z]|'~') break ;; esac
+        done
+        key="$key$rest"
+      fi
+      case "$key" in
+        $'\033[A'|$'\033OA'|k) sel=$(( sel > 0 ? sel - 1 : n - 1 )) ;;
+        $'\033[B'|$'\033OB'|j) sel=$(( sel < n - 1 ? sel + 1 : 0 )) ;;
+        ''|$'\n'|$'\r')
+          if [ "$sel" = 0 ]; then PICKED_IMG=""; else PICKED_IMG="${paths[$(( sel - 1 ))]}"; fi
+          # 清掉选择屏，回到列表（suspend_run 会再接管一次备用屏）
+          printf '\033[H\033[2J'
+          return 0 ;;
+        $'\033'|q|Q)
+          printf '\033[H\033[2J'
+          return 1 ;;
+      esac
+    done
+    return 1
+  }
+
   suspend_run() {   # 退出备用屏跑一条命令（输出留在正常屏幕里），按任意键回来
     local slug="$1"; shift
     tui_leave
@@ -1714,7 +2072,19 @@ sys.stdout.write("\n".join(out) + "\n")
         if [ "$ans" = y ] || [ "$ans" = Y ]; then
           suspend_run "${slugs[$sel]}" cmd_uninstall --yes --with-shortcut "${slugs[$sel]}"
         fi ;;
-      3) suspend_run "${slugs[$sel]}" cmd_cover "${slugs[$sel]}" ;;
+      3)
+        # 先出选择器选图（游戏目录里的图片），再用它做封面 + 按文件名改名
+        if pick_image "${slugs[$sel]}"; then
+          if [ -n "$PICKED_IMG" ]; then
+            # 门禁和安装器同一套（--adopt）：
+            #   文件名带 cover-<名字> → 连游戏名一起改（只有这一种图有改名权）；
+            #   普通图片            → 游戏名一动不动，改成「图片」去符合约定
+            #                         （原地重命名成 cover-<当前游戏名>.<ext>）
+            suspend_run "${slugs[$sel]}" cmd_cover "${slugs[$sel]}" --image "$PICKED_IMG" --image-auto --adopt
+          else
+            suspend_run "${slugs[$sel]}" cmd_cover "${slugs[$sel]}"
+          fi
+        fi ;;
       4) suspend_run "${slugs[$sel]}" cmd_fix "${slugs[$sel]}" ;;
     esac
     expanded=-1
@@ -1810,6 +2180,156 @@ DLL_QUARANTINE='d3d11.dll dxgi.dll d3d10core.dll d3d12.dll d3d9.dll'
 
 # store/<slug>/meta.tsv 里的一个键（Deck 上读）
 mget() { rsh "sed -n 's/^$2=//p' \"\${HOME}/deckkit/services/games/store/$1/meta.tsv\"" | head -1; }
+
+# 改 meta.tsv 里的一个键（**没有就追加**）：老记录里没写过 lang=/rtp=，
+# 直接 sed 会静默什么都不做，然后下次判断又当成「没记录」。
+meta_set() {   # <slug> <key> <value>
+  rsh "f=\"\${HOME}/deckkit/services/games/store/$1/meta.tsv\"; [ -f \"\$f\" ] || exit 0
+       if grep -q '^$2=' \"\$f\"; then sed -i 's|^$2=.*|$2=$3|' \"\$f\"; else printf '%s\\n' '$2=$3' >> \"\$f\"; fi" 2>/dev/null
+}
+
+# —————————— RTP（RPG Maker 的共用素材包）——————————
+# VX Ace 启动时**先查注册表**里那条 RTP 指向的目录在不在，不在就弹
+# "RPGVXAce RTP is required to run this game."，点掉就退出 —— 又一种「打不开」。
+# RTP 不是游戏文件，是引擎素材库（VX Ace 那份约 196M），而且**每个 prefix 一条
+# 注册表项**。所以文件在 Deck 上只放一份，注册表指到它的 Z: 路径，谁也不占 prefix：
+#     ~/.local/share/deckkit/rtp/<RTP 名>      （名字就是 Game.ini 里 RTP= 那个值）
+# 实测来源：Mac 上装过官方 RTP 的 CrossOver bottle 里就有它
+#   ~/Library/Application Support/CrossOver/Bottles/<bottle>/drive_c/RPGVXAce_RTP
+# —— rtp_guess_local 就是去那儿找，找不到再用 --from 明说。
+
+rtp_guess_local() {
+  local b d
+  for b in "$HOME/Library/Application Support/CrossOver/Bottles"/*/drive_c; do
+    [ -d "$b" ] || continue
+    d="$(ls -d "$b"/*RTP* 2>/dev/null | head -1)"
+    [ -n "$d" ] && { printf '%s' "$d"; return 0; }
+  done
+  return 1
+}
+
+# 游戏声明了 RTP 之后收个尾：Deck 上已经有这份就顺手登记进这个 prefix；
+# 没有就明确说清「不装会怎样、怎么装」—— 别让用户下次去猜那个报错框的意思。
+rtp_settle() {   # <appid> <RTP 名> [slug]
+  local appid="${1:-}" rtp="${2:-}" slug="${3:-}"
+  [ -n "$appid" ] && [ -n "$rtp" ] || return 0
+  if rsh "test -d \"\$HOME/.local/share/deckkit/rtp/$rtp\" && echo yes" 2>/dev/null | grep -q yes; then
+    if gctl rtp-register "$appid" "$rtp" >/dev/null 2>&1; then
+      ok "RTP ${rtp} 已登记进这个 prefix（文件在 Deck 上共享一份：deck games rtp status）"
+    else
+      warn "RTP ${rtp} 登记失败 —— 起不来就跑：deck games rtp install ${slug:-all}"
+    fi
+  else
+    warn "游戏要 RTP（Game.ini 里 RTP=${rtp}），Deck 上还没有这份 —— 不装的话点开始只弹
+     \"${rtp} RTP is required to run this game.\" 然后退出。
+     装：deck games rtp install ${slug:-all} [--from <RTP 目录>]"
+  fi
+}
+
+cmd_rtp() {
+  local action="${1:-status}"; shift || true
+  case "$action" in
+    status|ls) rtp_status ;;
+    install)   rtp_install "$@" ;;
+    *) die "用法：deck games rtp [status | install [--from <RTP 目录>] [名字|all]]" ;;
+  esac
+}
+
+rtp_status() {
+  require_deck
+  hdr "RTP（RPG Maker 运行库）"
+  local have; have="$(rsh "ls -1 \"\$HOME/.local/share/deckkit/rtp\" 2>/dev/null | tr '\n' ' '")"
+  if [ -n "${have% }" ]; then ok "Deck 上已有：$have"
+  else dim "  Deck 上还没有 RTP —— deck games rtp install --from <RTP 目录>"; fi
+  local slug name exe ini rtp appid reg n=0
+  for slug in $(games_table | cut -f1); do
+    exe="$(mget "$slug" game_exe)"
+    [ -n "$exe" ] || continue
+    ini="$(ini_path_of "$exe")"
+    rtp="$(rtp_name_of_ini "$ini")"
+    [ -n "$rtp" ] || continue
+    n=$((n + 1)); name="$(mget "$slug" name)"; appid="$(mget "$slug" appid)"
+    reg="$(gctl rtp-check "$appid" "$rtp" 2>/dev/null | tr -d '\r' | head -1)"
+    if [ -n "$reg" ]; then ok "${name}  ${rtp} → ${reg}"
+    else warn "${name}  ${rtp} 没登记（deck games rtp install ${slug}）"; fi
+  done
+  [ "$n" -gt 0 ] || dim "  没有游戏在 Game.ini 里声明 RTP="
+}
+
+rtp_install() {
+  local from="" want="all"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) shift; from="${1:-}" ;;
+      -*) die "rtp install: 不认识的选项 $1" ;;
+      *) want="$1" ;;
+    esac
+    shift
+  done
+  require_deck
+  local slugs r
+  if [ "$want" = all ]; then
+    slugs="$(games_table | cut -f1)"
+    [ -n "$slugs" ] || { warn "还没有装过游戏"; return 0; }
+  else
+    r="$(resolve_slug "$want")"; [ -n "$r" ] || die "没有叫「${want}」的记录"
+    slugs="$r"
+  fi
+  # 谁要 RTP、要的是哪一份（同一个 RTP 名只传一次）
+  local ids="" slug rtp
+  for slug in $slugs; do
+    rtp="$(rtp_name_of_ini "$(ini_path_of "$(mget "$slug" game_exe)")")"
+    [ -n "$rtp" ] && ids="$ids$rtp"$'\n'
+  done
+  ids="$(printf '%s' "$ids" | sed '/^$/d' | sort -u)"
+  [ -n "$ids" ] || die "这些游戏的 Game.ini 里没有 RTP= —— 不是 RTP 游戏，或 ini 不在主程序旁边"
+  local nid; nid="$(printf '%s\n' "$ids" | wc -l | tr -d ' ')"
+  if [ -z "$from" ]; then
+    from="$(rtp_guess_local)" || die "找不到本机的 RTP 目录（Mac 上装过 VX Ace RTP 的话通常在
+     ~/Library/Application Support/CrossOver/Bottles/<bottle>/drive_c/RPGVXAce_RTP）
+     用 --from <目录> 指定"
+  fi
+  [ -d "$from" ] || die "不是目录：$from"
+
+  hdr "RTP 上传（Deck 上共享一份，各 prefix 只登记注册表）"
+  local id src lc rc2
+  for id in $ids; do
+    if [ -d "$from/$id" ]; then src="$from/$id"
+    elif [ "$nid" = 1 ] && [ -d "$from" ]; then src="$from"
+    else die "找不到 ${id} 的 RTP 目录（${from}/${id}）—— 不同 RTP 各给一份"
+    fi
+    lc="$(find "$src" -type f ! -name 'unins*' 2>/dev/null | wc -l | tr -d ' ')"
+    rc2="$(rsh "find \"\$HOME/.local/share/deckkit/rtp/$id\" -type f 2>/dev/null | wc -l" | tr -d ' ')"
+    if [ "${rc2:-0}" = "$lc" ] && [ "$lc" != 0 ]; then
+      dim "  ${id} 已经在 Deck 上（$lc 个文件）—— 不重传"
+    else
+      say "  ==> ${id}（$(du -sh "$src" 2>/dev/null | cut -f1)，$lc 个文件）"
+      rsh "mkdir -p \"\$HOME/.local/share/deckkit/rtp\"" || die "Deck 上建目录失败"
+      # 和游戏本体一样：COPYFILE_DISABLE=1 + --no-xattrs，苹果那两样垃圾不进 Deck
+      COPYFILE_DISABLE=1 tar --no-xattrs -C "$src" -cf - \
+        --exclude='unins*' --exclude='.DS_Store' --exclude='._*' . \
+        | rsh "rm -rf \"\$HOME/.local/share/deckkit/rtp/$id\"; mkdir -p \"\$HOME/.local/share/deckkit/rtp/$id\"; tar -xf - -C \"\$HOME/.local/share/deckkit/rtp/$id\"" \
+        || die "上传失败"
+      ok "${id} → ~/.local/share/deckkit/rtp/${id}（$(rsh "du -sh \"\$HOME/.local/share/deckkit/rtp/$id\" | cut -f1")）"
+    fi
+  done
+
+  hdr "登记到游戏的 prefix"
+  local appid name
+  for slug in $slugs; do
+    rtp="$(rtp_name_of_ini "$(ini_path_of "$(mget "$slug" game_exe)")")"
+    [ -n "$rtp" ] || continue
+    appid="$(mget "$slug" appid)"
+    name="$(mget "$slug" name)"
+    if gctl rtp-register "$appid" "$rtp" >/dev/null 2>&1; then
+      ok "${name}  ${rtp} 已登记"
+      meta_set "$slug" rtp "$rtp"
+    else
+      warn "${name} 登记失败（这个 prefix 还没建过？先启动游戏一次再试）"
+    fi
+  done
+  dim "  说明：RTP 文件是 Deck 上的一份共享目录，删游戏不会删它；要清就 rm -rf ~/.local/share/deckkit/rtp"
+}
 
 # 老 NW.js 黑屏的针对性修复：往**这款游戏自己的** package.json 里加
 #   main: www/index.html?canvas        （RPG Maker MV 据此走 Canvas 渲染）
@@ -2035,10 +2555,11 @@ fix_nfc_names() {
 }
 
 cmd_fix() {
-  local want="" exeopt="" nocover=0 nwjs_canvas=0 nwjs_undo=0 only_webgl=0 only_nfc=0
+  local want="" exeopt="" nocover=0 nwjs_canvas=0 nwjs_undo=0 only_webgl=0 only_nfc=0 langopt=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --exe) shift; exeopt="${1:-}" ;;
+      --lang) shift; langopt="${1:-}" ;;   # 手动指定启动脚本里的 locale（自动判定看 Game.ini）
       --no-cover) nocover=1 ;;
       --nwjs-canvas) nwjs_canvas=1 ;;   # 老 NW.js 黑屏：给这款游戏加 Canvas/合成参数
       --nwjs-canvas-undo) nwjs_undo=1 ;;  # 撤销上面的改动
@@ -2049,7 +2570,7 @@ cmd_fix() {
     esac
     shift
   done
-  [ -n "$want" ] || die "用法：deck games fix <名字|all> [--exe <相对游戏目录的路径>] [--nwjs-canvas|--nwjs-canvas-undo|--nwjs-webgl|--nfc-names]"
+  [ -n "$want" ] || die "用法：deck games fix <名字|all> [--exe <相对游戏目录的路径>] [--lang <locale>] [--nwjs-canvas|--nwjs-canvas-undo|--nwjs-webgl|--nfc-names]"
   require_deck
 
   if [ "$nwjs_undo" = 1 ]; then
@@ -2098,7 +2619,7 @@ cmd_fix() {
 
     # ⓪ 先把 macOS 中转留下的 NFD 文件名规范化 —— 必须排在挑主程序之前：
     #    规范化会把主程序自己改名字（ぶちこめ☆… 这种带浊点的），先挑后改的话，
-    #    刚写好的 run.sh 会指向一个已经不存在的老名字（实测 Some Game 17）。
+    #    刚写好的 run.sh 会指向一个已经不存在的老名字（实测 Some Game 21）。
     fix_nfc_names "$slug" | sed 's/^/  /'
 
     # ① 主程序：默认按（已修好的）排除表重挑
@@ -2134,6 +2655,31 @@ cmd_fix() {
       write_launcher "$slug" "$appid" "$proton" "$(dirname "$cur_exe")" "$cur_exe" "$name" || die "写启动脚本失败"
       dim "  启动脚本缺 PROTON_USE_XALIA=0（Xalia 会卡住启动）—— 已补"
       changed=$((changed + 1))
+    fi
+
+    # ①.6 locale / RTP —— 汉化版最常卡在这两样上，而且表现都只是「点开始什么都不发生」：
+    #   locale：Game.ini 的 Title 不是 UTF-8 时，Wine 的代码页对不上它，
+    #           RGSS300.dll 的自校验判 "File corrupted !" 然后直接退出（实测 Some Game 14）。
+    #   RTP   ：Game.ini 声明了 RTP 而 prefix 里没登记 → "RPGVXAce RTP is required…"。
+    local ini lang rtp cur_lang
+    ini="$(ini_path_of "$(mget "$slug" game_exe)")"
+    if [ -n "$ini" ]; then
+      lang="${langopt:-$(ini_lang "$ini" "$name")}"
+      rtp="$(rtp_name_of_ini "$ini")"
+      cur_lang="$(mget "$slug" lang)"
+      if [ "$cur_lang" != "$lang" ]; then
+        if [ "$lang" = "C.UTF-8" ] && [ -z "$cur_lang" ]; then
+          meta_set "$slug" lang "C.UTF-8"        # 老记录缺这一行，只补记录，不白刷文件
+        else
+          write_launcher "$slug" "$appid" "$proton" "$(dirname "$(mget "$slug" game_exe)")" \
+            "$(mget "$slug" game_exe)" "$name" "$lang" || die "写启动脚本失败"
+          meta_set "$slug" lang "$lang"
+          ok "启动脚本 locale → ${lang}（Game.ini 的 Title 是 $(printf '%s' "$lang" | cut -d. -f1) 那套字节）"
+          changed=$((changed + 1))
+        fi
+      fi
+      [ -n "$rtp" ] && meta_set "$slug" rtp "$rtp"
+      rtp_settle "$appid" "$rtp" "$slug"
     fi
 
     # ② 游戏目录里自带的 Windows 版 DXVK —— 挪开（Wine 先看程序目录，这份在 Proton 下必崩）
@@ -2192,7 +2738,7 @@ deck_find_art() {
 # 不是这款游戏的美术。实测 Some Game 1：exe 抠出 256x256 的引擎标志，而游戏真正的
 # 立绘在 `www/icon/icon.png`（128x128，角色图）—— 两者 md5 完全不同，封面就错了。
 # 这不是 Some Game 1 独有：所有 NW.js 的 MV 游戏（含 deckkit 里正常那个
-# Some Game 19）都会中招，因为 peicon.py 只认 exe 资源段，
+# Some Game 23）都会中招，因为 peicon.py 只认 exe 资源段，
 # 不知道 NW.js 这个约定。
 #
 # 判据（NW.js 的官方约定，写在 package.json 里）：
@@ -2225,22 +2771,27 @@ for c in cands:
 
 cmd_cover() {
   local want="" image="" find_mode=0 quiet=0 no_icon=0 icon_fill=0 reicon=0 subtitle="非 Steam 游戏 · deckkit"
+  local image_fit=0 image_auto=0 adopt=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --image) shift; image="${1:-}" ;;
-      --no-icon) no_icon=1 ;;                  # 不要图标，退回纯排版封面
-      --reicon) reicon=1 ;;                    # 丢掉缓存，重新从 exe 抠一次图标
-      --icon-fill) icon_fill=1 ;;              # 把主程序图标铺满整张（默认是居中放 + 渐变取色）
-      --find) find_mode=1 ;;
+      --image) shift; image="${1:-}" ;;         # 底图（本机路径，或 Deck 上的 /home/deck/...）
+      --image-fit) image_fit=1 ;;               # 等比装下 + 模糊底（横图做竖版封面不被切）
+      --image-auto) image_auto=1 ;;             # 自动排版：比 2:3 宽就装下，竖图才填满裁切
+      --adopt) adopt=1 ;;                       # 从游戏目录挑的图：没 cover- 前缀就把**图**改名，有前缀才改游戏名
+      --no-icon) no_icon=1 ;;                   # 不要图标，退回纯排版封面
+      --reicon) reicon=1 ;;                     # 丢掉缓存，重新从 exe 抠一次图标
+      --icon-fill) icon_fill=1 ;;               # 把主程序图标铺满整张
+      --find) find_mode=1 ;;                    # 在游戏目录里找 title/cover/box… 那张
       --quiet) quiet=1 ;;
       --subtitle) shift; subtitle="${1:-}" ;;
       --no-subtitle) subtitle="" ;;
-      -*) die "cover: 不认识的选项 $1" ;;
+      -*) die "cover: 不认识的选项 $1（可用 --image <图> --image-fit --image-auto --find --no-icon --subtitle）" ;;
       *) want="$1" ;;
     esac
     shift
   done
-  [ -n "$want" ] || die "用法：deck games cover <名字|all> [--image <图片>] [--find]"
+  [ -n "$want" ] || die "用法：deck games cover <名字|all> [--image <图片（本机或 /home/deck/...）> [--image-fit|--image-auto] [--adopt]] [--find] [--no-icon] [--subtitle <小字>]"
+  [ "$want" = all ] && [ "$adopt" = 1 ] && die "--adopt 只能对单个游戏用"
   require_deck
   command -v swift >/dev/null 2>&1 || die "找不到 swift（画封面用；装一下 Xcode 命令行工具）"
   [ -f "$SVC_DIR/mac/cover.swift" ] || die "缺少 $SVC_DIR/mac/cover.swift"
@@ -2256,41 +2807,115 @@ cmd_cover() {
   fi
 
   [ "$quiet" = 1 ] || hdr "封面（写进 Steam 的 grid 目录）"
-  local slug appid name gdir art ok_n=0 skip_n=0
+  local slug appid name gdir ok_n=0 skip_n=0
   for slug in $slugs; do
-    appid="$(rsh "sed -n 's/^appid=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)"
-    name="$(rsh "sed -n 's/^name=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)"
-    gdir="$(rsh "sed -n 's/^game_dir=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)"
-    if [ -z "$gdir" ]; then
-      gdir="$(dirname "$(rsh "sed -n 's/^game_exe=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)")"
-    fi
+    appid="$(mget "$slug" appid)"
+    name="$(mget "$slug" name)"
+    gdir="$(mget "$slug" game_dir)"
+    [ -n "$gdir" ] || gdir="$(dirname "$(mget "$slug" game_exe)")"
     if [ -z "$appid" ] || [ -z "$name" ]; then
       warn "记录不全，跳过：$slug"; skip_n=$((skip_n + 1)); continue
     fi
 
-    # 底图：--image 指定 > --find 在游戏目录里找 > 不找（画排版封面）
-    local img="$image"
+    # ── 门禁（--adopt，TUI 选图走这条）──
+    # 带 `cover-<名字>` 前缀 = 授权改名（和安装器同一套判据）：游戏名换成前缀后面那串；
+    # 没前缀 = 只是一张图：**游戏名一动不动**，让这张图自己去符合约定（原地改名）。
+    if [ "$adopt" = 1 ] && [ -n "$image" ]; then
+      local pre; pre="$(cover_prefix_name "$image")"
+      if [ -n "$pre" ]; then
+        if [ "$pre" != "$name" ]; then
+          dim "  图片名带 cover- 前缀 → 游戏名 ${name} → ${pre}"
+          if apply_game_name "$slug" "$pre" 0; then name="$pre"
+          else warn "改名没成功，仍用旧名字「${name}」"; fi
+        fi
+      else
+        image="$(cover_adopt_file "$slug" "$image")"
+      fi
+      # 不管哪条路，落地的封面文件统一成 PNG（webp/tiff/bmp → png）
+      image="$(cover_normalize_ext "$image")"
+    fi
+
+    # ── 底图：--image > store 里存过的 > --find 在游戏目录里找 > 都没有就画排版封面 ──
+    local img="" src_local=""
+    if [ -n "$image" ]; then
+      mkdir -p "$COVER_TMP/$appid"
+      case "$image" in
+        /home/deck/*)
+          # TUI 的选择器、以及"装的时候按约定认的封面"给的都是 Deck 上的路径 ——
+          # 先拉回 Mac 再渲染（渲染器要 AppKit，Deck 上没有）
+          local sext="${image##*.}"; sext="$(printf '%s' "$sext" | tr 'A-Z' 'a-z')"
+          if scp -q "${SSH_OPTS[@]}" "$DECK_SSH:$image" "$COVER_TMP/$appid/src.$sext" 2>/dev/null; then
+            src_local="$COVER_TMP/$appid/src.$sext"
+          else
+            warn "取不到图片：$image"; skip_n=$((skip_n + 1)); continue
+          fi ;;
+        *)
+          if [ -f "$image" ]; then src_local="$image"
+          else warn "找不到图片：$image"; skip_n=$((skip_n + 1)); continue; fi ;;
+      esac
+      # 格式统一成 PNG/JPG：tiff/bmp/webp 一律先转。sips 走系统的 ImageIO，
+      # 顺手把 CMYK / 16bit / 怪 DPI 抹平（封面最终写回 png/jpg）
+      case "$(printf '%s' "$src_local" | tr 'A-Z' 'a-z')" in
+        *.png|*.jpg|*.jpeg) : ;;
+        *)
+          if sips -s format png "$src_local" --out "$COVER_TMP/$appid/src.png" >/dev/null 2>&1; then
+            [ "$quiet" = 1 ] || dim "  格式转换：$(basename "$image") → PNG"
+            src_local="$COVER_TMP/$appid/src.png"
+          else
+            warn "这个格式转不了：$(basename "$image")"; skip_n=$((skip_n + 1)); continue
+          fi ;;
+      esac
+      img="$src_local"
+      [ "$quiet" = 1 ] || dim "  底图：$(basename "$image")"
+    fi
+    if [ -z "$img" ]; then
+      local saved; saved="$(mget "$slug" cover_image)"
+      if [ -n "$saved" ] && rsh "test -s \"$saved\"" 2>/dev/null; then
+        mkdir -p "$COVER_TMP/$appid"
+        if scp -q "${SSH_OPTS[@]}" "$DECK_SSH:$saved" "$COVER_TMP/$appid/saved.${saved##*.}" 2>/dev/null; then
+          img="$COVER_TMP/$appid/saved.${saved##*.}"
+          [ "$quiet" = 1 ] || dim "  底图：store 里存过的 $(basename "$saved")"
+        fi
+      fi
+    fi
     if [ -z "$img" ] && [ "$find_mode" = 1 ]; then
       local found; found="$(deck_find_art "$gdir" || true)"
       if [ -n "$found" ]; then
         mkdir -p "$COVER_TMP/$appid"
         if scp -q "${SSH_OPTS[@]}" "$DECK_SSH:$found" "$COVER_TMP/$appid/art.${found##*.}"; then
           img="$COVER_TMP/$appid/art.${found##*.}"
+          # --find 找到的也存进 store：不然下次重画（rename / cover 不带参数）会退回
+          # 图标排版 —— 实测 rename 一次就把 Some Game 11 的立绘封面换成了图标版
+          src_local="$img"
           [ "$quiet" = 1 ] || dim "  底图：${found}"
         fi
       fi
     fi
-    if [ -n "$image" ] && [ ! -f "$image" ]; then die "找不到图片：$image"; fi
 
-    # 图标：**优先用游戏自己的**（NW.js 的 package.json → window.icon），
-    # 抠 exe 只当兜底 —— exe 里嵌的往往是引擎标志，不是这款游戏的美术。
-    # 缓存到 store（下次直接用），再拉到 Mac 渲染。
+    # ── 排版：--image-fit 显式 > --image-auto 按图的比例判 > 记住的上次选择 ──
+    # 竖版封面是 2:3；比它宽的图（4:3 / 16:10 的宣传图）填满裁切会把两边切掉
+    # （实测 560×420 的六人立绘只剩中间两位），竖图（真·封面）裁切才对。
+    local fit="$image_fit"
+    if [ "$fit" = 0 ] && [ "$image_auto" = 1 ] && [ -n "$img" ]; then
+      local pw ph
+      pw="$(sips -g pixelWidth  "$img" 2>/dev/null | awk '/pixelWidth/{print $2}')"
+      ph="$(sips -g pixelHeight "$img" 2>/dev/null | awk '/pixelHeight/{print $2}')"
+      case "${pw:-}" in ''|*[!0-9]*) pw="" ;; esac
+      case "${ph:-}" in ''|*[!0-9]*) ph="" ;; esac
+      if [ -n "$pw" ] && [ -n "$ph" ] && [ "$pw" -gt 0 ] && [ "$ph" -gt 0 ]; then
+        if awk -v w="$pw" -v h="$ph" 'BEGIN{exit !(w/h > 0.80)}'; then fit=1; fi
+        [ "$quiet" = 1 ] || dim "  排版：${pw}×${ph} → $([ "$fit" = 1 ] && echo '等比装下 + 模糊底' || echo '填满裁切')"
+      fi
+    elif [ "$fit" = 0 ]; then
+      [ "$(mget "$slug" cover_fit)" = 1 ] && fit=1
+    fi
+
+    # ── 图标：有底图就不放图标了（两个都画会叠在一起）；没底图才用图标排版 ──
     local icon_local="" rexe
-    rexe="$(rsh "sed -n 's/^game_exe=//p' \"\${HOME}/deckkit/services/games/store/$slug/meta.tsv\"" | head -1)"
-    if [ "$no_icon" = 0 ] && [ -z "$image" ]; then
+    rexe="$(mget "$slug" game_exe)"
+    if [ "$no_icon" = 0 ] && [ -z "$img" ]; then
       [ "$reicon" = 1 ] && rsh "rm -f \"$DECK_GAMES_ABS/store/$slug/icon.png\"" 2>/dev/null
       if ! rsh "test -s \"$DECK_GAMES_ABS/store/$slug/icon.png\"" 2>/dev/null; then
-        # ① 游戏自己的图标（最准）
         local own; own="$(game_own_icon "$gdir" || true)"
         if [ -n "$own" ]; then
           rsh "python3 -c \"
@@ -2303,7 +2928,6 @@ except Exception:
 \" $(printf '%q' "$own") \"$DECK_GAMES_ABS/store/$slug/icon.png\"" 2>/dev/null || true
           [ "$quiet" = 1 ] || dim "  图标来源：游戏自己的（$(basename "$own")）"
         fi
-        # ② 兜底：从主程序 exe 抠
         if ! rsh "test -s \"$DECK_GAMES_ABS/store/$slug/icon.png\"" 2>/dev/null && [ -n "$rexe" ]; then
           rsh "python3 \"$DECK_GAMES_ABS/peicon.py\" \"$rexe\" --best \"$DECK_GAMES_ABS/store/$slug/icon.png\"" >/dev/null 2>&1 || true
           [ "$quiet" = 1 ] || dim "  图标来源：主程序 exe（游戏没自带图标）"
@@ -2325,7 +2949,8 @@ except Exception:
     # icon_fill=0 也是"非空"，那个开关会永远生效（实测所有封面都变成了铺满模式）。
     local extra=""
     [ "$icon_fill" = 1 ] && extra="--icon-fill"
-    if ! swift "$SVC_DIR/mac/cover.swift" --name "$name" \
+    [ "$fit" = 1 ] && extra="${extra:+$extra }--image-fit"
+    if ! swift "$SVC_DIR/mac/cover.swift" --name "$(cover_title_of "$name")" \
          --out "$COVER_TMP/$appid/${appid}p.png" \
          --header "$COVER_TMP/$appid/${appid}_header.jpg" \
          --grid "$COVER_TMP/$appid/${appid}.png" \
@@ -2336,30 +2961,41 @@ except Exception:
       warn "渲染失败，跳过：$name"; skip_n=$((skip_n + 1)); continue
     fi
 
+    # 底图存进 store + 记进 meta：以后再重画（不带参数 / 选「不选图」）还是这张图。
+    # **只是显示用的素材**：不动名字、不动 Steam 条目、不切会话。
+    if [ -n "$src_local" ]; then
+      local ext="${src_local##*.}"
+      case "$ext" in jpg|jpeg|png|webp) : ;; *) ext=png ;; esac
+      local saved="$DECK_GAMES_ABS/store/$slug/art.$ext"
+      # 先删再传：scp（SFTP 后端）会把**源文件的权限**照搬到目标上，源图若是 0400，
+      # 目标就成了只读文件 —— 下一轮 scp 想覆盖它会被 "Permission denied" 挡回来（实测踩过）。
+      rsh "rm -f \"$saved\"" 2>/dev/null || true
+      if scp -q "${SSH_OPTS[@]}" "$src_local" "$DECK_SSH:$saved" 2>/dev/null; then
+        rsh "chmod 644 \"$saved\"" 2>/dev/null || true
+        meta_set "$slug" cover_image "$saved"
+        if [ "$fit" = 1 ]; then meta_set "$slug" cover_fit 1; else meta_set "$slug" cover_fit ""; fi
+        [ "$quiet" = 1 ] || dim "  底图已存到 store（以后重画封面默认还用这张）"
+      fi
+    fi
+
     local gd n=0
     while IFS= read -r gd; do
       [ -n "$gd" ] || continue
       # 只有「不是 deckkit 写的」那份才值得备份（用户自己放过的封面别冲掉）。
-      # 判据是 store 里的标记文件 —— 光看"文件在不在"会把我们上一轮生成的封面
-      # 也备份一遍（实测 7 个游戏留下 14 个 .deckkit-bak 垃圾）。
       if ! rsh "test -f \"\${HOME}/deckkit/services/games/store/$slug/cover.own\"" 2>/dev/null; then
         rsh "for f in \"$gd/${appid}p.png\" \"$gd/${appid}.png\" \"$gd/${appid}_header.jpg\" \"$gd/${appid}_hero.png\" \"$gd/${appid}_logo.png\"; do
                [ -f \"\$f\" ] && [ ! -f \"\$f.deckkit-bak\" ] && cp -p \"\$f\" \"\$f.deckkit-bak\"
              done" >/dev/null 2>&1 || true
       fi
       # COPYFILE_DISABLE=1 + --no-xattrs：不加的话 bsdtar 会给每个文件附一份
-      # AppleDouble（`._<appid>p.png`，163 字节）一起塞进 grid —— 实测 6 个游戏
-      # 留下 16 个 `._*` 垃圾文件，而 `ls`（不带 -a）根本看不出来。
-      # 写全套：竖版 p.png、横版 .png / _header.jpg / _hero.png / _logo.png
-      # （Deck 主页「最近游戏」那条横版卡用的是 hero + logo，之前只写了前两个所以那条是空的）
+      # AppleDouble（`._<appid>p.png`）一起塞进 grid。
       if COPYFILE_DISABLE=1 tar --no-xattrs -C "$COVER_TMP/$appid" -cf - \
            "${appid}p.png" "${appid}.png" "${appid}_header.jpg" \
            "${appid}_hero.png" "${appid}_logo.png" \
            | rsh "tar -xf - -C \"$gd\"" 2>/dev/null \
          && rsh "for f in \"$gd/${appid}p.png\" \"$gd/${appid}.png\" \"$gd/${appid}_header.jpg\" \"$gd/${appid}_hero.png\" \"$gd/${appid}_logo.png\"; do test -s \"\$f\" || exit 1; done" 2>/dev/null; then
         n=$((n + 1))
-        # 打上「这份封面是 deckkit 写的」标记，下次重新生成就不用备份自己了
-        rsh "printf '%s\n' '$appid' > \"\${HOME}/deckkit/services/games/store/$slug/cover.own\"" 2>/dev/null || true
+        rsh "printf '%s\\n' '$appid' > \"\${HOME}/deckkit/services/games/store/$slug/cover.own\"" 2>/dev/null || true
       else
         warn "写不进去：$gd"
       fi
@@ -2373,9 +3009,8 @@ except Exception:
   done
   [ "$quiet" = 1 ] && return 0
   dim "  共 ${ok_n} 个游戏生成封面${skip_n:+，跳过 $skip_n 个}"
-  dim "  Steam 正在跑的话，重启 Steam（或切一次 Gaming/桌面模式）才看得到新封面"
+  dim "  只是显示效果：不动名字/Steam 条目。Steam 在跑的话，重启 Steam（或切一次模式）才看得到"
 }
-
 
 cmd_help() {
   cat <<'EOF'
@@ -2387,11 +3022,80 @@ cmd_help() {
     deck games dir <名字>     在访达里打开本体目录（游戏文件 + 启动的工作目录）
     deck games appdata <名字> 在访达里打开 AppData（Windows 侧用户目录，存档另一半在这）
     deck games cover <名字|all>  生成封面写进 Steam 的 grid（装完会自动做；用主程序自带图标）
+                                TUI 里按「封面」会先出选择器：从游戏目录挑图（只换显示，不改名字）
+                                封面约定：主程序同级放 cover-<显示名>.png（装的时候自动认，名字也用它）
+                                --image <图> --image-auto/--image-fit 也能直接指定（只换显示，不改名字）
     deck games fix <名字|all>    维修：重挑主程序 + 挪开自带的 Windows 版 DXVK + 修 WebGL 参数 + 修 NFD 文件名
+                                另修 locale（Game.ini 不是 UTF-8 的汉化版：C.UTF-8 会判 "File corrupted !"）
+                                和 RTP（没登记就弹 "RPGVXAce RTP is required…"）；--lang 可手动指定
+    deck games rename <现名> <新名>   改显示名（Steam 库里的名字 + 封面上的字；appid/存档都不动）
+    deck games rtp [status]      看哪些游戏要 RTP、各 prefix 登记没登记
+    deck games rtp install [--from <RTP 目录>] [名字|all]   RTP 传到 Deck 共享一份 + 登记进 prefix
 EOF
   dim "  其它：deck games shortcut <名字> 只登记 Steam 条目 / protons / verify；全部：deck games help-all"
 }
 cmd_help_all() { deckkit_usage_of "$0"; }   # 行号同样不写死（原来的 2,30p 还会把 set -uo pipefail 打出来）
+
+# 把 Steam 里的显示名改成 $2。**只动两个地方**：meta.tsv 的 name= 和
+# shortcuts.vdf 的 AppName —— appid（= crc32("启动脚本"+名字)）不重算，它已经长在
+# compatdata/<appid>（存档、prefix）和 grid/<appid>*.png（封面）上了。
+# 单独一个函数：`deck games rename` 用它，别的路径（尤其封面）**不该**碰它。
+apply_game_name() {   # <slug> <新名字> [no_session]
+  local slug="$1" new="$2" no_session="${3:-0}"
+  local appid lpath
+  appid="$(mget "$slug" appid)"
+  [ -n "$appid" ] || { warn "记录里没有 appid：$slug"; return 1; }
+  meta_set "$slug" name "$new"
+  # run.sh 头一行注释里也写着名字，顺手对齐 —— 别让注释和现实分叉
+  lpath="$(launcher_path "$slug")"
+  rsh "sed -i '1,2s|^# deckkit games: .*|# deckkit games: ${new}  （deckkit 自动生成，别手改；要改就重跑 deck games add）|' \"$lpath\"" 2>/dev/null || true
+  ok "记录已改（deck games ls 就是新名字）"
+  # Steam 条目：写 shortcuts.vdf 必须 Steam 不在跑（它退出时会用内存里的列表覆盖文件）
+  ensure_session "$no_session"
+  if gctl shortcut-rename "$appid" "$new"; then
+    sleep 4
+    if gctl shortcut-has "$appid" >/dev/null 2>&1; then
+      ok "Steam 条目已改名 ✓"
+      return 0
+    fi
+    warn "写进去了但回读不到 —— 退出 Steam 再试一次"
+    return 1
+  fi
+  warn "改 Steam 条目失败 —— 先 deck games shortcut-check 看看"
+  return 1
+}
+
+cmd_rename() {
+  local old="${1:-}" new="${2:-}" no_session=0
+  shift 2 2>/dev/null || true
+  while [ $# -gt 0 ]; do
+    case "$1" in --no-session) no_session=1 ;; -*) die "rename: 不认识的选项 $1" ;; esac
+    shift
+  done
+  [ -n "$old" ] && [ -n "$new" ] || die "用法：deck games rename <现用名> <新名字> [--no-session]"
+  require_deck
+  local slug; slug="$(resolve_slug "$old")"
+  [ -n "$slug" ] || die "没有叫「${old}」的记录。deck games ls 看看有哪些"
+  local appid cur dup
+  appid="$(mget "$slug" appid)"; cur="$(mget "$slug" name)"
+  [ -n "$appid" ] || die "记录里没有 appid：$slug"
+  # 重名会让以后的 resolve_slug 抓错人，直接拦住
+  dup="$(games_table | awk -F'\t' -v n="$new" -v s="$slug" '$2==n && $1!=s {print $1; exit}')"
+  [ -z "$dup" ] || die "已经有游戏叫「${new}」（slug ${dup}）"
+  [ "$cur" = "$new" ] && { dim "  名字没变：${new}"; return 0; }
+
+  hdr "改名"
+  dim "  ${cur} → ${new}（appid ${appid} / prefix / 游戏目录都不动）"
+  apply_game_name "$slug" "$new" "$no_session" || return 1
+  dim "  切回 Gaming Mode 就能看到「${new}」"
+  # 封面上的字跟着新名字走 —— 但**只在存过底图时重画**：没有底图时重画会把
+  # 艺术图封面换成「渐变 + 小图标」版（实测 rename Some Game 12 踩过，原来的立绘封面没了）。
+  if [ "$no_session" = 0 ] && [ -n "$(mget "$slug" cover_image)" ]; then
+    cmd_cover "$slug" --quiet >/dev/null 2>&1 || true
+  elif [ "$no_session" = 0 ]; then
+    dim "  封面没动（这条没有存过底图；旧封面上的字可能还是旧名字，想要新的就用「封面」重选一次）"
+  fi
+}
 
 cmd_shortcut_check() { require_deck; hdr "shortcuts.vdf 无损性自检"; gctl shortcut-check; }
 cmd_shortcut_restore() {
@@ -2413,6 +3117,7 @@ case "${1:-}" in
   list|ls)        shift; cmd_list ;;
   install)        shift; cmd_install "$@" ;;
   shortcut)       shift; cmd_shortcut "$@" ;;
+  rename|mv)      shift; cmd_rename "$@" ;;
   desktop)        shift; cmd_desktop "$@" ;;
   finish)         shift; cmd_finish "$@" ;;
   ls|list)        shift; cmd_list ;;
@@ -2422,6 +3127,7 @@ case "${1:-}" in
   add)            shift; cmd_install "$@" ;;      # 简写：deck games add <exe>
   cover)          shift; cmd_cover "$@" ;;        # 生成立绘/封面写进 Steam 的 grid 目录
   fix)            shift; cmd_fix "$@" ;;          # 维修：重挑主程序 + 挪开游戏自带的 Windows 版 DXVK
+  rtp)            shift; cmd_rtp "$@" ;;          # RPG Maker 的 RTP：装一次（Deck 上共享）+ 登记进各 prefix
   rm|del|remove)  shift; cmd_rm "$@" ;;           # 简写：deck games rm <名字>（条目+本体一起删）
   clean)          cmd_clean ;;                    # 清掉残留的"已卸载"记录
   dir|folder|open-dir) shift; cmd_open_dir "$@" ;;   # 在访达里打开本体目录（走 files 的 NFS 挂载）

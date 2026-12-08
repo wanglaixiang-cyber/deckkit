@@ -13,12 +13,16 @@
 //                      [--logo <透明字标.png>]             # 1280×720 透明底，Steam 把它压在英雄图上
 //                      [--icon <exe 里抠出来的图标.png>]   # 渐变按图标主色上色 + 居中放这枚图标
 //                      [--icon-fill]                      # 改成把图标铺满整张
-//                      [--image <底图>]                    # 用别的图铺满
+//                      [--image <底图>]                    # 用别的图铺满（填满裁切）
+//                      [--image-fit]                      # 配 --image：模糊底 + 等比装下（不裁切，
+//                                                          #   横版立绘做竖版封面时不会切掉两边的人；
+//                                                          #   这时不再压游戏名——图里本来就有标题）
 //                      [--subtitle "<小字>"]
 //
 //  没有图时退回纯排版封面（中性深色渐变 + 标题）。
 // ============================================================
 import AppKit
+import CoreImage
 
 // ── 参数 ──
 var args: [String: String] = [:]
@@ -49,6 +53,11 @@ let logoPath = args["logo"]
 let iconPath = args["icon"]
 let imagePath = args["image"]
 let iconFill = flags.contains("icon-fill")
+// --image-fit：底图「等比装下」而不是「填满裁切」。
+// 为什么需要：游戏自带的宣传图多是横版（16:10 / 4:3），直接填进 600×900 的竖版
+// 会左右各切掉一大块——实测 Some Game 14 的六人立绘裁完只剩中间两位，标题也被切。
+// 做法是「同一张图模糊后铺满当底 + 原图等比装下居中」，于是整张图都看得见。
+let imageFit = flags.contains("image-fit")
 let subtitle = args["subtitle"] ?? ""
 
 // 底图/图标三选一：--image 铺满 > --icon-fill 铺满（用图标）> --icon 居中放图标
@@ -137,6 +146,43 @@ func drawFill(_ ctx: CGContext, path: String, size: NSSize, overall: CGFloat, sc
             ctx.restoreGState()
         }
     }
+}
+
+/// 高斯模糊（CoreImage）：给「装下」的那张图做个柔和的底
+func blurCG(_ cg: CGImage, radius: CGFloat) -> CGImage? {
+    let ci = CIImage(cgImage: cg)
+    guard let f = CIFilter(name: "CIGaussianBlur") else { return nil }
+    f.setValue(ci, forKey: kCIInputImageKey)
+    f.setValue(radius, forKey: kCIInputRadiusKey)
+    guard let out = f.outputImage else { return nil }
+    let ctx = CIContext(options: nil)
+    return ctx.createCGImage(out, from: ci.extent)
+}
+
+/// 模糊底 + 等比装下（--image-fit）：整张图都在，四周由它自己的模糊版本补满
+func drawFitFill(_ ctx: CGContext, path: String, size: NSSize) {
+    guard let img = NSImage(contentsOfFile: path),
+          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+    let iw = CGFloat(cg.width), ih = CGFloat(cg.height)
+    // 底：先按「填满裁切」取出正中间那块，模糊掉再铺满。
+    // 放大 1.15 倍再模糊：否则四周留白处是一整片死灰（实测第一版就是这样）；
+    // 半径按**源图**像素算（srcW/14），才留得住原图的颜色和大致结构。
+    let sFill = max(size.width / iw, size.height / ih) * 1.15
+    let srcW = size.width / sFill, srcH = size.height / sFill
+    let src = CGRect(x: (iw - srcW) / 2, y: (ih - srcH) / 2, width: srcW, height: srcH)
+    if let crop = cg.cropping(to: src), let soft = blurCG(crop, radius: min(srcW, srcH) / 14) {
+        ctx.draw(soft, in: CGRect(origin: .zero, size: size))
+    } else {
+        ctx.draw(cg, in: CGRect(origin: .zero, size: size))
+    }
+    ctx.setFillColor(NSColor.black.withAlphaComponent(0.26).cgColor)
+    ctx.fill(CGRect(origin: .zero, size: size))
+    // 上：原图等比装下、居中（不裁切）
+    let sFit = min(size.width / iw, size.height / ih)
+    let dw = iw * sFit, dh = ih * sFit
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: (size.width - dw) / 2, y: (size.height - dh) / 2,
+                            width: dw, height: dh))
 }
 
 /// 图标的「主色」：缩到 1×1 取平均（先铺黑底，免得透明区让颜色偏淡）
@@ -248,7 +294,7 @@ func drawTitle(_ text: String, box: CGRect, size: CGFloat, align: NSTextAlignmen
 func render(size: NSSize, title: String, sub: String, look: Look, titleBox: CGRect,
             titleAlign: NSTextAlignment, mark: CGRect, iconCenter: CGPoint, iconMax: CGFloat,
             maxLines: Int, out: String, jpeg: Bool,
-            drawTitleText: Bool = true, transparent: Bool = false) {
+            drawTitleText: Bool = true, transparent: Bool = false, fitFill: Bool = false) {
     // 显式像素尺寸的位图上下文：Retina 上 lockFocus 会渲染成 2 倍大（实测）
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
                                      pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
@@ -263,7 +309,9 @@ func render(size: NSSize, title: String, sub: String, look: Look, titleBox: CGRe
     let ctx = NSGraphicsContext.current!.cgContext
 
     if !transparent {
-        if let f = look.fill, !f.isEmpty {
+        if let f = look.fill, !f.isEmpty, fitFill {
+            drawFitFill(ctx, path: f, size: size)
+        } else if let f = look.fill, !f.isEmpty {
             drawFill(ctx, path: f, size: size, overall: 0.28, scrim: 0.9)
         } else {
             drawGradient(ctx, size: size, tintFrom: look.tintFrom)
@@ -304,14 +352,18 @@ func render(size: NSSize, title: String, sub: String, look: Look, titleBox: CGRe
 
 // ── 竖版封面 600×900 ──
 render(size: NSSize(width: 600, height: 900), title: name, sub: subtitle, look: look,
-       // 铺满底图 → 标题压在下半；放图标 → 标题让到下方、图标占中间；纯排版 → 居中
-       titleBox: hasFill ? CGRect(x: 56, y: 140, width: 488, height: 380)
+       // 铺满底图 → 标题压在下半；放图标 → 标题让到下方、图标占中间；纯排版 → 居中；
+       // --image-fit → 图按原比例居中，标题落进图下面那条留白里（那张图本身只有 4:3）
+       titleBox: imageFit ? CGRect(x: 56, y: 56, width: 488, height: 150)
+                : hasFill ? CGRect(x: 56, y: 140, width: 488, height: 380)
                 : hasIcon ? CGRect(x: 56, y: 110, width: 488, height: 300)
                           : CGRect(x: 56, y: 300, width: 488, height: 430),
        titleAlign: .center,
-       mark: CGRect(x: 278, y: 52, width: 44, height: 44 * MARK_H / MARK_W),
+       // fit 模式下机身标记会和标题抢中间那条（标题居中、标记也在中间），挪走不画
+       mark: imageFit ? CGRect(x: 0, y: 0, width: 0, height: 0)
+                      : CGRect(x: 278, y: 52, width: 44, height: 44 * MARK_H / MARK_W),
        iconCenter: CGPoint(x: 300, y: 610), iconMax: 360,
-       maxLines: 5, out: outPath, jpeg: false)
+       maxLines: 5, out: outPath, jpeg: false, fitFill: imageFit)
 
 // ── 横版头图 460×215 ──
 if let hp = headerPath, !hp.isEmpty {
@@ -322,7 +374,7 @@ if let hp = headerPath, !hp.isEmpty {
            titleAlign: .left,
            mark: CGRect(x: 408, y: 12, width: 26, height: 26 * MARK_H / MARK_W),
            iconCenter: CGPoint(x: 372, y: 110), iconMax: 130,
-           maxLines: 3, out: hp, jpeg: true)
+           maxLines: 3, out: hp, jpeg: true, drawTitleText: !imageFit, fitFill: imageFit)
 }
 // ── 横版方图 920×430（就是 grid/<appid>.png 那张，标题在左、图标在右）──
 if let gp = gridPath, !gp.isEmpty {
@@ -332,7 +384,7 @@ if let gp = gridPath, !gp.isEmpty {
            titleAlign: .left,
            mark: CGRect(x: 820, y: 26, width: 44, height: 44 * MARK_H / MARK_W),
            iconCenter: CGPoint(x: 740, y: 215), iconMax: 250,
-           maxLines: 3, out: gp, jpeg: false)
+           maxLines: 3, out: gp, jpeg: false, drawTitleText: !imageFit, fitFill: imageFit)
 }
 
 // ── 横版英雄图 1920×620（Steam Deck 主页「最近游戏」那张横版卡用的就是它）──
@@ -342,7 +394,7 @@ if let hp = heroPath, !hp.isEmpty {
            titleBox: CGRect(x: 96, y: 120, width: 1000, height: 300), titleAlign: .left,
            mark: CGRect(x: 1820, y: 40, width: 46, height: 46 * MARK_H / MARK_W),
            iconCenter: CGPoint(x: 960, y: 310), iconMax: 400,
-           maxLines: 2, out: hp, jpeg: false, drawTitleText: false)
+           maxLines: 2, out: hp, jpeg: false, drawTitleText: false, fitFill: imageFit)
 }
 
 // ── 透明字标 1280×720：Steam 把它压在英雄图上（不写字标时它自己用游戏名）──

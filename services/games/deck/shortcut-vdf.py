@@ -5,6 +5,7 @@
 #    shortcut-vdf.py --check <steam>/userdata        无损性自检（解析→回写是否与原文一致）
 #    shortcut-vdf.py --add   <steam>/userdata <appid> <名字> <linux exe> <起始目录> [图标]
 #    shortcut-vdf.py --has   <steam>/userdata <appid> 回读确认（按 appid 找，不看名字）
+#    shortcut-vdf.py --rename <steam>/userdata <appid> <新名字>   只改显示名（appid/Exe 都不动）
 #
 #  shortcuts.vdf 是 Steam 的二进制 KeyValues：
 #    0x00 嵌套对象（后跟键名 NUL）    0x01 字符串（键名 NUL 值 NUL）
@@ -232,6 +233,61 @@ def cmd_add(userdata, appid, name, exe, startdir, icon=""):
     return 0
 
 
+def cmd_rename(userdata, appid, name):
+    """只改「显示的」那一栏名字
+
+    appid / Exe / StartDir 一个都不动：prefix（compatdata/<appid>）、封面文件名
+    （grid/<appid>*.png）、run.sh 的路径全挂在 appid 上，改名不该牵动它们。
+    名字在 vdf 里有两个键：新版是 AppName，老版本是 appname —— 有哪个改哪个，
+    都没有就补一个 AppName。
+    """
+    fs = files_of(userdata)
+    if not fs:
+        print("  ! %s 下没有 config/shortcuts.vdf（Steam 还没建过快捷方式？）" % userdata)
+        return 1
+    if steam_running():
+        print("  ! Steam 正在运行 —— 先完全退出 Steam 再写（否则会被它覆盖回去）")
+        return 1
+    want = int(appid) & 0xFFFFFFFF
+    done = 0
+    for f in fs:
+        raw = open(f, "rb").read()
+        try:
+            root, tail, closes = parse(raw)
+        except Exception as e:
+            print("  ✗ %s 解析失败：%s" % (os.path.basename(f), e))
+            continue
+        # 自检照旧：先确认「解析→回写 = 原文」，通过了才有资格往下改
+        if dump(root, tail, closes) != raw:
+            print("  ! %s 解析不自洽，先跑 --check 看细节" % os.path.basename(f))
+            continue
+        sc = next((v for k, t, v in root if t == "obj"), None) or []
+        hit = 0
+        for _k, t, v in sc:
+            if t != "obj":
+                continue
+            aid = next((x for kk, tt, x in v if kk == "appid" and tt == "int"), None)
+            if aid is None or (int(aid) & 0xFFFFFFFF) != want:
+                continue
+            touched = False
+            for i2, (kk, tt, _vv) in enumerate(v):
+                if tt == "str" and kk in ("AppName", "appname"):
+                    v[i2] = (kk, tt, name)
+                    touched = True
+            if not touched:
+                v.insert(1, ("AppName", "str", name))
+            hit += 1
+        if hit == 0:
+            print("  ! %s 里没有 appid %s 这条" % (os.path.basename(f), appid))
+            continue
+        out = dump(root, tail, closes)
+        shutil.copy2(f, f + ".deckkit-bak-" + time.strftime("%Y%m%d-%H%M%S"))
+        open(f, "wb").write(out)
+        print("  ✓ %s 里改名为「%s」(appid %s)" % (os.path.basename(f), name, appid))
+        done += 1
+    return 0 if done else 1
+
+
 def cmd_has(userdata, appid):
     """回读确认：这个 appid 真的落在 live 文件里吗
 
@@ -375,6 +431,8 @@ def main():
     a = sys.argv[1:]
     if len(a) >= 3 and a[0] == "--has":
         return cmd_has(a[1], a[2])
+    if len(a) >= 4 and a[0] == "--rename":
+        return cmd_rename(a[1], a[2], a[3])
     if len(a) >= 3 and a[0] == "--remove":
         return cmd_remove(a[1], a[2])
     if len(a) >= 2 and a[0] == "--restore":

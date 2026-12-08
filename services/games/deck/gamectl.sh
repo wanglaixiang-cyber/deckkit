@@ -14,7 +14,10 @@
 #    gamectl.sh steam-running                0 = 在跑，1 = 没跑（写 shortcuts 前要确认）
 #    gamectl.sh shortcut-check               shortcuts.vdf 解析/回写是否无损
 #    gamectl.sh shortcut-has <appid>         回读确认（按 appid，名字是日文也能查）
+#    gamectl.sh shortcut-rename <appid> <名字>  只改 Steam 里显示的名字（appid/Exe 不动）
 #    gamectl.sh shortcut-add <appid> <名字> <linux exe> <起始目录> [图标]
+#    gamectl.sh rtp-register <appid> <RTP 名>   把 Deck 上那份共享 RTP 登记进这个 prefix
+#    gamectl.sh rtp-check <appid> <RTP 名>      回读登记值（没登记就空；只读 system.reg，不起 wine）
 #
 #  为什么需要它：Windows 游戏/安装器在 Deck 上要跑在**属于自己的 Proton prefix**
 #  里，并且需要显示会话（桌面模式）。这套环境装配 + 安装前后对比，就是本服务干的事。
@@ -228,6 +231,80 @@ cmd_remove_prefix() {
 
 cmd_steam_running() { pgrep -x steam >/dev/null 2>&1; }
 
+# —————————— RTP 注册（RPG Maker VX Ace / VX / XP）——————————
+# 引擎启动时只认注册表：HKLM\Software\<Enterbrain 子键>\RTP\<RTP 名> = 一个目录。
+# 键名跟 RTP 名走（RPGVXAce → RGSS3，RPGVX → RGSS2，RPGXP → RGSS）；
+# 写 Wow6432Node 是因为 RGSS300.dll 是 32 位，在 64 位 prefix 里读的就是那一支。
+# 目录本身放 Linux 侧（~/.local/share/deckkit/rtp/<名>），注册表写 Z:\... 指过去 ——
+# 一份 RTP（VX Ace 那份约 196M）供所有 prefix 用，不必每个 prefix 拷一份。
+rtp_reg_key() {   # <RTP 名> → Enterbrain 下的子键
+  case "$1" in
+    RPGVXAce*)      printf 'RGSS3' ;;
+    RPGVX*)         printf 'RGSS2' ;;
+    RPGXP*|RPG2000*) printf 'RGSS' ;;
+    *)              printf 'RGSS3' ;;
+  esac
+}
+
+# 只读 prefix 的 system.reg（Wine 把 HKLM 落盘成这个文件），不起 wine：
+# 回读一次没必要再拉一遍整个引擎。section 在文件里写成
+#   [Software\\Wow6432Node\\Enterbrain\\RGSS3\\RTP]
+# （反斜杠是双写转义的），值那一行是 "RPGVXAce"="Z:\\home\\deck\\..."
+RTP_CHECK_PY='
+import sys
+path, key, name = sys.argv[1], sys.argv[2], sys.argv[3]
+want = "[Software\\\\Wow6432Node\\\\Enterbrain\\\\" + key + "\\\\RTP]"
+sec = None
+try:
+    with open(path, "rb") as f:
+        for raw in f:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line.startswith("["):
+                sec = line.split("]")[0] + "]"
+                continue
+            if sec != want or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip().strip(chr(34)) == name:
+                print(v.strip().strip(chr(34)).replace("\\\\", "\\"))
+                break
+except OSError:
+    pass
+'
+
+cmd_rtp_check() {   # <appid> <RTP 名> → 打印登记的值；没登记就什么都不打
+  local id="$1" name="$2" key reg
+  key="$(rtp_reg_key "$name")"
+  reg="$(prefix_dir "$id")/pfx/system.reg"   # compatdata/<id>/pfx 才是 WINEPREFIX 本体
+  [ -f "$reg" ] || return 0
+  python3 -c "$RTP_CHECK_PY" "$reg" "$key" "$name"
+}
+
+cmd_rtp_register() {   # <appid> <RTP 名>
+  local id="$1" name="$2"
+  [ -n "$id" ] && [ -n "$name" ] || die "用法：gamectl.sh rtp-register <appid> <RTP 名>"
+  local dir="$HOME/.local/share/deckkit/rtp/$name"
+  [ -d "$dir" ] || die "Deck 上还没有这份 RTP：${dir}（Mac 上 deck games rtp install 会传上来）"
+  local p; p="$(prefix_dir "$id")"
+  [ -d "$p" ] || mkdir -p "$p"
+  local proton; proton="$(pick_proton)" || die "Deck 上没找到 Proton"
+  deckkit_proton_env "$p"
+  # Z: 是 Wine 里的根 —— RTP 放 Linux 侧，注册表指过去（不必往每个 prefix 里拷 200M）
+  local win key
+  win="Z:$(printf '%s' "$dir" | tr '/' '\\')"
+  key="HKLM\\Software\\Wow6432Node\\Enterbrain\\$(rtp_reg_key "$name")\\RTP"
+  if [ -x "${DECK_LOG_TOOL:-/nonexistent}" ]; then
+    "$DECK_LOG_TOOL" games-install "===== RTP 登记：appid $id  $name = $win =====" >/dev/null 2>&1 || true
+  fi
+  # reg.exe 是 Proton 里的内置程序；--force 覆盖写（幂等，重跑不会叠）
+  "${PROTONS_DIR}/${proton}/proton" run 'C:\windows\system32\reg.exe' \
+    add "$key" /v "$name" /t REG_SZ /d "$win" /f >>"$INSTALL_LOG" 2>&1 \
+    || die "写注册表失败（日志 ${INSTALL_LOG}）"
+  local got; got="$(cmd_rtp_check "$id" "$name")"
+  [ -n "$got" ] || die "注册表写完但回读不到（prefix 的 wineserver 还没落盘？再跑一次）"
+  printf '%s\n' "$got"
+}
+
 cmd_shortcut_check() {
   python3 "$SELF_DIR/shortcut-vdf.py" --check "$STEAM/userdata" 2>&1
 }
@@ -235,6 +312,8 @@ cmd_shortcut_check() {
 cmd_shortcut_remove() { python3 "$SELF_DIR/shortcut-vdf.py" --remove "$STEAM/userdata" "$1"; }
 
 cmd_shortcut_has() { python3 "$SELF_DIR/shortcut-vdf.py" --has "$STEAM/userdata" "$1"; }
+
+cmd_shortcut_rename() { python3 "$SELF_DIR/shortcut-vdf.py" --rename "$STEAM/userdata" "$1" "$2"; }
 
 cmd_shortcut_restore() { python3 "$SELF_DIR/shortcut-vdf.py" --restore "$STEAM/userdata"; }
 
@@ -255,9 +334,12 @@ case "${1:-help}" in
   steam-running) cmd_steam_running && { echo running; exit 0; } || { echo stopped; exit 1; } ;;
   shortcut-check) cmd_shortcut_check ;;
   shortcut-has)     shift; cmd_shortcut_has "$@" ;;
+  shortcut-rename)  shift; cmd_shortcut_rename "$@" ;;
   shortcut-add)     shift; cmd_shortcut_add "$@" ;;
   shortcut-restore) cmd_shortcut_restore ;;
   shortcut-remove)  shift; cmd_shortcut_remove "$@" ;;
+  rtp-register)     shift; cmd_rtp_register "$@" ;;
+  rtp-check)        shift; cmd_rtp_check "$@" ;;
   -h|--help|help|"") sed -n '2,20p' "$0" | sed 's/^# \?//' ;;
   *) die "gamectl 不认识的子命令：$1" ;;
 esac

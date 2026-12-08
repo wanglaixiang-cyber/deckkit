@@ -77,8 +77,8 @@ Some Game 5 ver1.01（SRPG Studio，878M 免安装目录）：
   真能跑（按 Steam 的默认环境：不设 PROTON_LOG 即 WINEDEBUG=-all、DXVK_LOG_LEVEL=none）：
     run.sh → game.exe 15.9% CPU + 窗口「Some Game 5ver1.01」1024x768 ✓
 
-Some Game 12（RPG Maker MZ / NW.js，本体在 kdm/ 子目录，1.3G）：
-  deck games add '.../Some Game 12/Some Game 12.exe'
+Some Game 12 (Some Game 11)（RPG Maker MZ / NW.js，本体在 kdm/ 子目录，1.3G）：
+  deck games add '.../Some Game 12 (Some Game 11)/Some Game 12.exe'
     → 挑中的是根目录那个 358KB 的 **HSP3 外壳**（字符串里有 OnionSoftware.hsp3.exe +
       ShellExecuteA/WinExec，它只负责转去启动 kdm\Game.exe；游戏自带的
       启动说明.txt 也写着"在 Wine/Proton 下文字会乱码，不用它也行"）
@@ -86,7 +86,7 @@ Some Game 12（RPG Maker MZ / NW.js，本体在 kdm/ 子目录，1.3G）：
     → 在 Steam 里点（04:04 / 04:05 / 04:24 三次）：console-linux.txt 停在
       [Gamescope WSI] Executable name: xalia.exe —— 之后一条 Game: … 都没有，
       7 秒后 Steam 把这一批 tracked process 全移除
-  deck games fix 'Some Game 12' --exe kdm/Game.exe
+  deck games fix 'Some Game 12 (Some Game 11)' --exe kdm/Game.exe
     → run.sh 改成 cd .../game/kdm 再跑 Game.exe；模板这时已带 PROTON_USE_XALIA=0
     → NW.js 的 38 个进程（main + gpu-process + renderer + utility）全部起来，游戏可玩 ✓
 
@@ -97,6 +97,56 @@ Some Game 12（RPG Maker MZ / NW.js，本体在 kdm/ 子目录，1.3G）：
        卡住（proton 拉起它之后就没下文）。所以 run.sh 模板现在直接 PROTON_USE_XALIA=0。
     3) 子目录里的 NW.js，package.json 不在 game_dir —— `fix --nwjs-webgl` 以前会报
        "没有 package.json"，现在按「主程序所在目录 → game_dir」找。
+
+Some Game 14（RPG Maker VX Ace，324M 免安装，Game.rgss3a 337M）：
+  deck games add '.../Some Game 14/Game.exe'
+    → 判定免安装 → 324M 拷过去 → appid 4139396012 → 空 prefix
+    → 在 Steam 里点开始：窗口出现 16 秒后整批进程消失，DXVK 一个交换链都不建
+      （console-linux.txt 里唯一建过 Vulkan 交换链的是 explorer.exe）—— 典型的「打不开」
+    → 取证：XGetImage 抓那个 640x480 的窗口（Gaming 模式下抓根窗口只有黑屏，
+      rootless Xwayland），再用 WINEDEBUG=+msgbox 让它把框里的字打出来：
+        "File corrupted ! Please run a virus-check, then reinstall the application."
+      —— RGSS300.dll 的自校验（Game.ini 的 Title 是 GBK，C.UTF-8 的代码页解不开）
+    → 只把 LANG 换成 zh_CN.UTF-8，同一份文件：不弹这个框了，冒出第二个对话框：
+        "RPGVXAce RTP is required to run this game."
+    → deck games rtp install（从 Mac 的 CrossOver bottle 传 195M 到
+      ~/.local/share/deckkit/rtp/RPGVXAce，并登记进这个 prefix）
+    → 进标题画面（640x480，中文菜单「新的游戏 / 继续游戏 / 退出游戏」）✓
+  教训：
+    1) RPG Maker 的「打不开」有两道独立的闸门，而且**都只弹一个框、点掉就退** ——
+       所以看起来才像「什么都没发生」。只看 Steam 日志的话，能看到的只有「16 秒后进程消失」。
+    2) 取证别急着截图：WINEDEBUG=+msgbox 会把 MessageBox 的文字直接打出来；
+       要截图也只能 XGetImage 抓单个窗口（rootless Xwayland 的根窗口是空的）。
+    3) 别把 locale 当成「随便给个 UTF-8 就行」—— **代码页必须和 Game.ini 里那些字节对得上**。
+
+```
+
+## RPG Maker：locale 与 RTP（两种「点开始什么都不发生」）
+
+这两样都不是 deckkit 造成的，但都是这类游戏在 Deck 上「打不开」的头号原因；判据全在
+游戏目录的 `Game.ini` 里，所以 `deck games add` / `fix` 会自动判、自动处理：
+
+| 现象（点掉就退，所以看着像「没反应」） | 根因 | 处理 |
+|---|---|---|
+| `File corrupted ! Please run a virus-check, then reinstall the application.` | VX Ace 的 `Game.ini` 是 ANSI 的（汉化版 Title 是 GBK 字节），`RGSS300.dll` 启动时按**当前 ANSI 代码页**读它做自校验。Wine 的代码页跟着 `LANG` 走：`C.UTF-8` → 代码页 65001 → 那串 GBK 字节解不开 → 判「文件被改过」 | 启动脚本按 `Game.ini` 的 Title 定 locale：GBK → `zh_CN.UTF-8`、Shift-JIS → `ja_JP.UTF-8`、合法 UTF-8 → 维持原来的 `C.UTF-8` 兜底 |
+| `RPGVXAce RTP is required to run this game.` | `Game.ini` 里写了 `RTP=RPGVXAce`，但 prefix 的注册表里没有这条 RTP（`HKLM\Software\Wow6432Node\Enterbrain\RGSS3\RTP`） | `deck games rtp install`：RTP 传到 Deck 共享一份，再登记进每个要它的 prefix |
+
+- **locale 是「按游戏」写进 `run.sh` 的，而且判出来不是 `C.UTF-8` 时是强制写死** ——
+  Steam 在 Gaming 模式下自己会带一个 UTF-8 的 `LANG`（`en_US.UTF-8` 这类），
+  `${LANG:-C.UTF-8}` 那种兜底根本兜不到它。这是实测出来的：同一份文件，
+  `C.UTF-8` 弹 File corrupted、`zh_CN.UTF-8` 直接进标题画面。
+- 判定只看 `Game.ini` 的 `Title=` 那串字节：先试 UTF-8；不是就 GBK / Shift-JIS 各解一遍，
+  取「不像乱码」的那个 —— GBK 字节当 Shift-JIS 解会得到满屏半角片假名（`ｱｻﾄﾞ…`），
+  这是最好认的乱码特征。判错可以改判：`deck games fix <名字> --lang ja_JP.UTF-8`。
+- **RTP 不进 prefix**：文件放 `~/.local/share/deckkit/rtp/<RTP 名>`（VX Ace 那份约 196M），
+  注册表写 `Z:\…` 指过去 —— 一份 RTP 供所有 prefix 用，`deck games rm` 删游戏不会删它。
+- Mac 上装过官方 RTP 的话（CrossOver bottle 里那个 `drive_c/RPGVXAce_RTP`）
+  `rtp install` 会自动找到；没有就用 `--from <目录>` 明说。
+
+```bash
+deck games rtp status                     # 哪些游戏要 RTP、各 prefix 登记没登记
+deck games rtp install [--from <目录>]    # 传到 Deck 共享一份 + 登记进所有要它的 prefix
+deck games fix <名字> --lang zh_CN.UTF-8   # 手动指定 locale（自动判定见上）
 ```
 
 ## 封面（`deck games cover`）
@@ -117,6 +167,9 @@ Steam 给「非 Steam 快捷方式」的封面就是往它自己的 grid 目录�
 deck games cover <名字|all>             # 默认：游戏自带图标居中 + 背景按图标主色上色 + 标题
 deck games cover <名字> --icon-fill     # 把图标铺满整张
 deck games cover <名字> --image 图.png   # 拿别的图铺满（居中裁切 + 压暗 + 标题）
+deck games cover <名字> --image 图.png --image-fit   # 同上，但图「等比装下」+ 模糊底（整张都看得见）
+deck games cover <名字> --image 图.png --image-auto  # 按图的比例自动选：比 2:3 宽就装下，竖图才裁切
+deck games cover <名字> --image 图.png --no-icon     # 纯用这张图（不放图标）
 deck games cover <名字> --find          # 在游戏目录里找像 title/cover/box/package/jacket/logo 的图铺满
 deck games cover <名字> --no-icon       # 不要图标，退回纯排版封面（深色渐变 + 标题）
 deck games cover <名字> --reicon        # 丢掉缓存的图标，重新取一次
@@ -128,7 +181,7 @@ deck games cover <名字> --reicon        # 丢掉缓存的图标，重新取一
   **RPG Maker MV 的官方标志**（戴学士帽拿剑的 Q 版小人），不是这款游戏的美术。
   实测 Some Game 1：exe 抠出 256×256 的引擎标志，而游戏真正的立绘在 `www/icon/icon.png`
   （128×128，角色图），md5 完全不同 —— 封面就挂了个引擎图标上去。
-  **所有 NW.js 的 MV 游戏都会中招**（含正常那个 Some Game 19）。
+  **所有 NW.js 的 MV 游戏都会中招**（含正常那个 Some Game 23）。
   取图顺序：
   1. `package.json` 的 `window.icon`（NW.js 的官方约定，通常就是 `www/icon/icon.png`）
   2. 兜底约定的 `www/icon/icon.png` / `icon.png`（≥1KB 才算，避开占位小图）
@@ -143,10 +196,85 @@ deck games cover <名字> --reicon        # 丢掉缓存的图标，重新取一
   `bgimage/` 那种 CG —— 自动挑到不该出现在主界面的图，比没封面更糟。想用哪张，`--image` 明说。
   取到的图不满意就用 `--no-icon`（纯排版）或 `--image <图>` 换掉，就这么简单。
 - 换过取图顺序之后，**老封面要重生成**才生效：`deck games cover <名字> --reicon`。
+- **`--image` 给的底图会存进 store**（`store/<slug>/art.<ext>`，并记进 meta 的 `cover_image=`）——
+  以后再 `deck games cover <名字>`（不带参数）也还是这张图，不会退回图标排版；想换就再给一次 `--image`。
+- **`--image` 可以直接给 Deck 上的路径**（`/home/deck/...`）：TUI 的「封面」给的就是这种，
+  service 先把它拉回 Mac 再渲染；非 png/jpg 的格式（tiff/bmp/webp…）会先用 `sips` 转成 PNG
+  —— 顺带把 CMYK / 16bit / 怪 DPI 这些坑抹平。
+- **`--image-auto` 是按图的比例判的**（不是按人眼）：源图比 600×900（2:3）更宽就「等比装下 +
+  模糊底」，更窄（竖图，也就是正经封面）就填满裁切。判过的结果和底图一起记进 meta
+  （`cover_fit=`），下次不带参数重画还是这套。
+- **横版立绘做竖版封面要加 `--image-fit`**：`--image` 默认是「填满裁切」，600×900 的竖版会把
+  4:3 / 16:10 的宣传图左右各切掉一大块（实测 Some Game 14：六人立绘只剩中间两位，标题也被切）。
+  `--image-fit` 改成「同一张图模糊后铺满当底 + 原图等比装下居中」，标题落在图下面那条留白里，
+  四周留白用图自己的模糊版本补（放大 1.15 倍再模糊，半径按源图像素算 —— 否则是一片死灰）。
 - 覆盖之前会把**用户自己放过的**封面留一份 `<appid>p.png.deckkit-bak`（靠 store 里的
   `cover.own` 标记区分"是不是 deckkit 写的"，所以重新生成时不会反复备份自己的图）；
   `deck games rm` 会把封面、备份、缓存的图标和标记一起清掉。
 - **Steam 正在跑的话，要重启 Steam（或切一次 Gaming/桌面模式）才看得到新封面。**
+
+### 装的时候自动认封面：`cover-<显示名>.<图>`
+
+不想装完再挑图，就把封面图放在**主程序同级**（`deck games add` 你点选的那个 exe 旁边），这样命名：
+
+| 文件名 | 效果 |
+|---|---|
+| `cover-Some Game 14.png` | 这张图当封面；**装的那一刻** Steam 里显示的名字就是 `Some Game 14` |
+| `cover.png` | 只当封面，名字照旧（目录名 / `--name`） |
+
+命名范式（和 `游戏汉化规范` 工作区同一套）：**`汉化名称（原版名称）`**，全角括号、中文在前 ——
+库里按中文扫、按中文搜；原版名放括号里照样搜得到，反过来长标题会把中文挤掉。
+**封面上的字只取括号前那段**（`cover_title_of`）：原图里通常已经压着原名了，整串再写一遍既挤又重复。
+
+- 前缀认 `cover-` / `封面-`（大小写不敏感），扩展名 `png/jpg/jpeg/webp/tif/tiff/bmp` 都行 ——
+  非 png/jpg 会**自动转 PNG**（sips），原图不用你转。
+- 名字只在**装机那一刻**从文件名取：那时本来就要写 Steam 条目，取名零成本。
+- **事后换封面永远不改名字**：`deck games cover` / TUI 的选择器只写 `grid/<appid>*.png`，
+  不碰 `shortcuts.vdf`、不切会话、不动 Steam 条目 —— 封面只是显示效果。
+  （Steam 自己要把新图读进去才会显示：重启 Steam 或切一次 Gaming/桌面模式。）
+- 安装器装出来的游戏（不是拷目录那种）同样认这个约定：装完在游戏目录里找到它就用。
+- **找不到 cover- 就退回默认封面**：渐变底 + 主程序图标 + 游戏名（老逻辑），不会有「没封面」的空白条目。
+- **落地的封面文件统一是 PNG**：TUI 选图（`--adopt`）和装机时，给的若是 webp / tiff / bmp，
+  会在 Deck 上原地转成 `.png` 并删掉原文件（Deck 自带 ffmpeg），顺带清掉 Finder 走 NFS/SMB
+  拷文件留下的 `._同名` 影子文件。你 Mac 上的原件不动。
+
+### 终端里的「封面」：先在游戏目录里选图
+
+列表里按「封面」不再是「用图标重新排版」，而是**先出选择器**：
+
+1. 从游戏目录（3 层以内）列出 png/jpg/jpeg/tif/tiff/bmp/webp，**先浅后深、同层体积大的在前** ——
+   宣传图一般就放在根目录、而且最大（实测某作：DLsite 的原图 692 KiB 排第一，
+   后面才是 `icon/icon.png`）。
+2. `↑↓` 选、回车用这张、Esc 取消。
+3. 选中后走 `cmd_cover --image <Deck 上的路径> --image-auto --adopt`：转格式 → 自动排版 → 写封面 → 回列表。
+   这里有个**门禁**，和安装器同一套判据 —— 只有带 `cover-` 前缀的图才有改名权：
+
+   | 选中的文件名 | 结果 |
+   |---|---|
+   | `cover-某名字.png` | 游戏名改成「某名字」（会切一次会话，和 `deck games rename` 同路），再换封面 |
+   | `封面图.png`（普通图） | **游戏名一动不动**；把这张图**原地改名**成 `cover-<当前游戏名>.png`，再拿它当封面 |
+
+   所以随手挑一张图不会把游戏名顶掉；想让名字跟着变，就把图命名成 `cover-<新名字>.png`。
+   普通图被改名，是为了让游戏目录里始终只有一份「命名规范」的封面 —— 重装时安装器一眼就能认出来。
+4. 第一行「不选图 · 用主程序图标重新排版」保留原来的图标排版封面。
+
+想连名字一起定，就用上面那个 `cover-<显示名>.<图>` 约定重装一次（或者单独 `deck games rename`）；
+换封面本身不该牵扯名字。
+
+## 改名（`deck games rename`）
+
+```bash
+deck games rename <现用名> <新名字>     # Steam 库里的名字 + meta；appid/prefix/存档/游戏目录都不动
+```
+
+- **只改「显示名」**。appid 是用 `crc32("启动脚本"+名字)` 算出来的，重算等于把
+  `compatdata/<appid>`（存档、prefix）和 `grid/<appid>*.png`（封面）全丢下 —— 所以改名
+  不动 appid，只改两处：`meta.tsv` 的 `name=` 和 `shortcuts.vdf` 里的 `AppName`。
+- 改完会**顺便重画一次封面**（封面上的字跟着变），并回读 `shortcuts.vdf` 确认。
+- 写 `shortcuts.vdf` 必须 Steam 不在跑，所以它会先切到桌面模式、请 Steam 退出（和
+  `deck games shortcut` 同一套流程）；完事切回 Gaming Mode 就是新名字。
+- 重名会直接被拦住（否则以后的 `deck games <名字>` 会抓错人）。不想切会话就加 `--no-session`
+  （那就得自己先完全退出 Steam，否则写进去会被它覆盖）。
 
 ## 终端里的游戏管理（方向键操作）
 
@@ -289,7 +417,7 @@ GameCanvas 1280x720，非黑像素 8.84%，中心像素 RGBA(69,57,82)  ← canv
 | `ffmpegsumo.dll` | **有** | 无（并进 nw.dll 了） |
 | `www/js/rpg_core.js` | 有（RPG Maker MV） | 有 |
 
-实测对照：`Some Game 1`（老，黑屏）vs `Some Game 19`（新，正常）判据完全相反。
+实测对照：`Some Game 1`（老，黑屏）vs `Some Game 23`（新，正常）判据完全相反。
 `deck games add` 装完会**自动检测并提示**（只提示，不拦、不改参数）：
 
 > ⚠ 检测到「RPG Maker MV、老 NW.js、ffmpegsumo」—— 这类在 Proton 下有黑屏先例
